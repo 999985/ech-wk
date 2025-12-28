@@ -1,74 +1,63 @@
 import { connect } from 'cloudflare:sockets';
 
 // ==========================================
-// 配置区域
+// 1. 配置区域
 // ==========================================
-// 优选 IP 列表 (用于竞速连接)
-const CF_FALLBACK_IPS = [
+
+// 系统默认兜底列表 (仅当 KV 为空或未绑定时用于代理连接，不干扰管理面板)
+const DEFAULT_FALLBACK_IPS = [
   'tw.881288.xyz:443',
   '47.242.191.41:2056',
   '220.128.110.108:43',
-  '115.94.122.118:50001',
-  'as.ezawa.dpdns.org',
-  '360tw1.ihom.eu.org',
-  '360tw2.ihom.eu.org',
-  'all.ai9527.top',
-  '443-wrt-yx.888687.xyz',
-  'yxip.now.cc',
-  'bpb.yousef.isegaro.com',
-  'cip.tronbank.site',
-  'kr.cmliu.cloudns.org.cdn.cloudflare.net',
-  'proxyip.cmliussss.net',
-  'proxyip.fxxk.dedyn.io',
-  'nezha.lzj.pp.ua',
-  'sg.881288.xyz:443',
-  'sjc.o00o.ooo:443',
   '193.122.114.82:443'
 ];
 
-// 鉴权 Token (留空则不验证)
+// 鉴权 Token
 const TOKEN = '1'; 
+
+// 自动剔除阈值
+const MAX_FAILURES = 10; 
 
 export default {
   async fetch(request, env, ctx) {
     try {
+      const url = new URL(request.url);
       const upgradeHeader = request.headers.get('Upgrade');
       
-      // 1. 基础检查：是否为 WebSocket 请求
-      if (!upgradeHeader || upgradeHeader.toLowerCase() !== 'websocket') {
-        return new URL(request.url).pathname === '/' 
-          ? new Response('', { status: 400 })
-          : new Response('', { status: 426 });
+      // 全局检查 KV 状态
+      const isKvBound = !!env.KV;
+
+      // 1. 管理面板
+      if (url.pathname === '/admin') {
+        return handleAdmin(request, env, isKvBound);
       }
 
-      // 2. 鉴权逻辑：检查 Sec-WebSocket-Protocol
+      // 2. API 接口
+      if (url.pathname.startsWith('/api/')) {
+        return handleApi(request, env, isKvBound);
+      }
+
+      // 3. WebSocket 代理
+      if (!upgradeHeader || upgradeHeader.toLowerCase() !== 'websocket') {
+        return new Response('Worker is running.', { status: 200 });
+      }
+
       const protocolHeader = request.headers.get('Sec-WebSocket-Protocol');
       if (TOKEN && protocolHeader !== TOKEN) {
         return new Response('Unauthorized', { status: 401 });
       }
 
-      // 3. 建立 WebSocket 对
       const webSocketPair = new WebSocketPair();
       const [client, server] = Object.values(webSocketPair);
 
       server.accept();
-      
-      // 4. 核心优化：使用 waitUntil 保持 Worker 活跃
-      // 这能防止在异步 I/O 等待期间 Worker 被冻结
-      ctx.waitUntil(handleSession(server));
+      ctx.waitUntil(handleSession(server, env, ctx));
 
-      // 5. 构建响应头
-      const responseInit = {
+      return new Response(null, {
         status: 101,
-        webSocket: client
-      };
-      
-      // 如果客户端带了 Token，服务端响应时也要带回去，符合协议规范
-      if (protocolHeader) {
-        responseInit.headers = { 'Sec-WebSocket-Protocol': protocolHeader };
-      }
-
-      return new Response(null, responseInit);
+        webSocket: client,
+        headers: protocolHeader ? { 'Sec-WebSocket-Protocol': protocolHeader } : {}
+      });
       
     } catch (err) {
       return new Response(err.toString(), { status: 500 });
@@ -77,23 +66,181 @@ export default {
 };
 
 // ==========================================
-// 会话处理逻辑
+// 2. API 接口 (逻辑修复)
 // ==========================================
-async function handleSession(webSocket) {
+async function handleApi(request, env, isKvBound) {
+  const url = new URL(request.url);
+  const token = url.searchParams.get('token');
+  
+  if (token !== TOKEN) return new Response(JSON.stringify({ error: 'Unauthorized' }), { status: 401 });
+
+  const headers = { 'Content-Type': 'application/json', 'Cache-Control': 'no-store' };
+
+  // 获取列表：明确区分 KV 和 Default
+  if (url.pathname === '/api/list') {
+    if (!isKvBound) {
+      return new Response(JSON.stringify({ 
+        source: 'system', 
+        ips: DEFAULT_FALLBACK_IPS, 
+        msg: 'KV 未绑定' 
+      }), { headers });
+    }
+
+    // 读取 KV
+    const kvData = await env.KV.get('FALLBACK_IPS', { type: 'json' });
+    
+    if (!kvData || !Array.isArray(kvData) || kvData.length === 0) {
+      // KV 绑定了但为空
+      return new Response(JSON.stringify({ 
+        source: 'kv_empty', 
+        ips: [], 
+        msg: 'KV 为空' 
+      }), { headers });
+    }
+
+    // KV 有数据
+    return new Response(JSON.stringify({ 
+      source: 'kv', 
+      ips: kvData, 
+      msg: 'KV 数据' 
+    }), { headers });
+  }
+
+  // 测速接口
+  if (url.pathname === '/api/test-single') {
+    const ip = url.searchParams.get('ip');
+    if(!ip) return new Response(JSON.stringify({ status: 'fail', msg: '无IP' }), { headers });
+    const result = await dualTestIp(ip);
+    return new Response(JSON.stringify(result), { headers });
+  }
+
+  // 写操作 (必须绑定 KV)
+  if (!isKvBound) {
+    return new Response(JSON.stringify({ error: 'KV_MISSING', msg: '未绑定 KV 无法写入' }), { status: 500 });
+  }
+
+  const currentList = (await env.KV.get('FALLBACK_IPS', { type: 'json' })) || [];
+
+  if (request.method === 'POST') {
+    // 批量添加
+    if (url.pathname === '/api/batch-add') {
+      const body = await request.json();
+      const combined = new Set([...currentList, ...(body.ips || [])]);
+      await env.KV.put('FALLBACK_IPS', JSON.stringify(Array.from(combined)));
+      return new Response(JSON.stringify({ status: 'ok', count: combined.size }), { headers });
+    }
+    
+    // 删除单个
+    if (url.pathname === '/api/del') {
+      const body = await request.json();
+      const newList = currentList.filter(i => i !== body.ip);
+      await env.KV.put('FALLBACK_IPS', JSON.stringify(newList));
+      await env.KV.delete(`FAIL_COUNT:${body.ip}`);
+      return new Response(JSON.stringify({ status: 'ok' }), { headers });
+    }
+
+    // 批量删除
+    if (url.pathname === '/api/batch-del') {
+      const body = await request.json();
+      const ipsToDelete = new Set(body.ips || []);
+      const newList = currentList.filter(ip => !ipsToDelete.has(ip));
+      await env.KV.put('FALLBACK_IPS', JSON.stringify(newList));
+      return new Response(JSON.stringify({ status: 'ok', left: newList.length }), { headers });
+    }
+    
+    // 重置
+    if (url.pathname === '/api/reset') {
+      await env.KV.delete('FALLBACK_IPS');
+      return new Response(JSON.stringify({ status: 'reset' }), { headers });
+    }
+  }
+  return new Response('404', { status: 404 });
+}
+
+// === 高精度双重测速 ===
+async function dualTestIp(ipStr) {
+  // 第一次测试
+  const r1 = await performSingleTest(ipStr);
+  if (!r1.success) return r1; 
+
+  // 间隔 150ms 第二次
+  await new Promise(r => setTimeout(r, 150));
+  const r2 = await performSingleTest(ipStr);
+
+  // 计算平均延迟
+  const avgLatency = Math.round((r1.latency + (r2.success ? r2.latency : r1.latency)) / 2);
+  
+  return {
+    status: 'ok',
+    success: true,
+    latency: avgLatency,
+    is_cf: r1.is_cf,
+    http_code: r1.http_code,
+    msg: 'OK'
+  };
+}
+
+async function performSingleTest(ipStr) {
+  const { host, port } = parseAddr(ipStr);
+  const finalPort = port || 443;
+  let socket;
+  const start = Date.now();
+
+  try {
+    // 1. TCP 连接 (2秒超时，提高灵敏度)
+    socket = connect({ hostname: host, port: finalPort }, { secureTransport: 'off', allowHalfOpen: false });
+    const timeoutPromise = new Promise((_, reject) => setTimeout(() => reject(new Error('TIMEOUT')), 2000));
+    await Promise.race([socket.opened, timeoutPromise]);
+    
+    const tcpTime = Date.now() - start;
+
+    // 2. HTTP 验证
+    const writer = socket.writable.getWriter();
+    const reader = socket.readable.getReader();
+    // 增加 User-Agent 和 Close
+    const req = `HEAD / HTTP/1.1\r\nHost: www.cloudflare.com\r\nUser-Agent: CF-Test-Worker\r\nConnection: close\r\n\r\n`;
+    
+    await writer.write(new TextEncoder().encode(req));
+    
+    // 读取响应 (1.5秒超时)
+    const readTimeout = new Promise((_, reject) => setTimeout(() => reject(new Error('READ_TIMEOUT')), 1500));
+    const { value, done } = await Promise.race([reader.read(), readTimeout]);
+    
+    writer.releaseLock();
+    reader.releaseLock();
+    socket.close();
+
+    if (done || !value) throw new Error('EMPTY_RESPONSE');
+    
+    const text = new TextDecoder().decode(value);
+    const isCf = /Server:\s*cloudflare/i.test(text);
+    
+    // 提取状态码
+    const statusMatch = text.match(/HTTP\/1\.\d (\d+)/);
+    const statusCode = statusMatch ? parseInt(statusMatch[1]) : 0;
+
+    return { success: true, latency: tcpTime, is_cf: isCf, http_code: statusCode };
+
+  } catch (e) {
+    if(socket) try{socket.close()}catch{}
+    return { success: false, msg: e.message, latency: -1 };
+  }
+}
+
+// ==========================================
+// 3. WebSocket 代理 (保持稳定逻辑)
+// ==========================================
+async function handleSession(webSocket, env, ctx) {
   let remoteSocket = null;
   let writer = null;
   let reader = null;
   let isConnected = false;
 
-  // 统一关闭函数：确保所有资源被释放，防止内存泄漏
   const close = () => {
     isConnected = false;
     try { webSocket.close(); } catch {}
     try { 
-      if(remoteSocket) {
-        remoteSocket.close();
-      }
-      // 释放流锁是必须的，否则下次无法复用或回收
+      if(remoteSocket) remoteSocket.close();
       if(writer) writer.releaseLock();
       if(reader) reader.releaseLock();
     } catch {}
@@ -102,181 +249,490 @@ async function handleSession(webSocket) {
   webSocket.addEventListener('message', async (event) => {
     try {
       const data = event.data;
-
-      // 1. 极速模式：连接建立后的二进制数据直接透传
       if (data instanceof ArrayBuffer) {
-        if (isConnected && writer) {
-          // 优化：捕获写入错误，避免未捕获 Promise 导致 Worker 崩溃
-          writer.write(new Uint8Array(data)).catch(close);
-        }
+        if (isConnected && writer) writer.write(new Uint8Array(data)).catch(close);
         return;
       }
-
-      // 2. 握手模式：处理 CONNECT 请求
       if (!isConnected && typeof data === 'string' && (data.includes('CONNECT') || data.includes('conn'))) {
         const parts = parseTarget(data);
-        if (!parts) {
-          webSocket.send('ERROR: Invalid target');
-          return close();
-        }
-
-        // ============================================================
-        // 核心优化：并发竞速连接 (Happy Eyeballs)
-        // ============================================================
-        remoteSocket = await raceConnect(parts.host, parts.port);
-        
-        if (!remoteSocket) {
-          webSocket.send('ERROR: Connection failed');
-          return close();
-        }
-
+        if (!parts) return close();
+        remoteSocket = await raceConnect(parts.host, parts.port, env, ctx);
+        if (!remoteSocket) return close();
         isConnected = true;
-        
-        // 获取读写流
         writer = remoteSocket.writable.getWriter();
         reader = remoteSocket.readable.getReader();
-
-        // 告知客户端连接成功
         webSocket.send('CONNECTED');
-
-        // 启动数据泵 (Remote -> WebSocket)
-        // 这是一个异步循环，不使用 await，让它在后台运行
         pumpRemoteToWs(reader, webSocket).catch(close);
       }
-    } catch (err) {
-      close();
-    }
+    } catch (err) { close(); }
   });
-
   webSocket.addEventListener('close', close);
   webSocket.addEventListener('error', close);
 }
 
-// ============================================================
-// 核心函数：竞速连接 (Race)
-// ============================================================
-async function raceConnect(host, port) {
+async function raceConnect(host, port, env, ctx) {
   const tasks = [];
+  const options = { secureTransport: 'off', allowHalfOpen: false, noDelay: true };
+  tasks.push(wrapPromise(connect({ hostname: host, port: port }, options)));
   
-  // 关键优化：TCP 参数调优
-  const socketOptions = {
-    secureTransport: 'off',
-    allowHalfOpen: false,
-    noDelay: true // 禁用 Nagle 算法，显著降低延迟
-  };
-
-  // 任务1: 直连 (Direct)
-  // 解析：尝试直接由 Worker 连接目标，通常这是最快路径
-  const directPromise = connect({ 
-    hostname: host, 
-    port: port 
-  }, socketOptions);
-  tasks.push(wrapPromise(directPromise));
-
-  // 任务2: 优选 IP (Proxy/Fallback)
-  // 解析：尝试连接指定的优选 IP，利用 SNI 路由机制
-  const fallbackPromise = connectToFallback(host, port, socketOptions);
-  tasks.push(wrapPromise(fallbackPromise));
-
-  try {
-    // Promise.any: 只要有一个成功，立即返回，无需等待另一个失败
-    const winner = await Promise.any(tasks);
-    return winner;
-  } catch (err) {
-    // 全部失败
-    return null;
-  }
-}
-
-// 辅助函数：连接优选 IP
-async function connectToFallback(originalHost, originalPort, options) {
-  // 随机选择一个优选 IP
-  const fallbackStr = CF_FALLBACK_IPS[Math.floor(Math.random() * CF_FALLBACK_IPS.length)];
-  const { host, port } = parseAddr(fallbackStr);
-  
-  try {
-    // 如果优选 IP 字符串里没有端口，就用原目标的端口
-    // 这里的原理是：连接到 CF 的节点 IP，但随后发送的 TLS ClientHello 包含原始 SNI
-    const socket = connect({ 
-      hostname: host, 
-      port: port || originalPort 
-    }, options);
-    
-    return socket;
-  } catch (e) {
-    throw e;
-  }
-}
-
-// 辅助函数：确保 socket 真正连接建立 (Opened)
-async function wrapPromise(promise) {
-  try {
-    const socket = await promise;
-    await socket.opened; // 必须等待这一步，否则可能拿到未就绪的 socket
-    return socket;
-  } catch (e) {
-    throw e;
-  }
-}
-
-// ============================================================
-// 高效数据泵 (Remote -> WebSocket)
-// ============================================================
-async function pumpRemoteToWs(reader, webSocket) {
-  try {
-    while (true) {
-      const { done, value } = await reader.read();
-      if (done) break;
-      
-      // 检查 WebSocket 状态，避免在关闭状态下发送
-      if (webSocket.readyState === WebSocket.OPEN) {
-        webSocket.send(value);
-      } else {
-        break; // WS 已断开，停止读取
+  // 代理逻辑：如果 KV 有就用 KV，没有就用默认
+  // 这里直接读取 KV，不做 API 那样的复杂判断，追求速度
+  let fallbackList = DEFAULT_FALLBACK_IPS;
+  if (env.KV) {
+    try {
+      const kvList = await env.KV.get('FALLBACK_IPS', { type: 'json' });
+      if (Array.isArray(kvList) && kvList.length > 0) {
+        fallbackList = kvList;
       }
-    }
+    } catch(e) {}
+  }
+
+  const fallbackStr = fallbackList[Math.floor(Math.random() * fallbackList.length)];
+  tasks.push(wrapPromise(connectToFallback(host, port, fallbackStr, options, env, ctx)));
+  
+  try { return await Promise.any(tasks); } catch { return null; }
+}
+
+async function connectToFallback(ogHost, ogPort, fallbackStr, options, env, ctx) {
+  const { host, port } = parseAddr(fallbackStr);
+  try {
+    const socket = connect({ hostname: host, port: port || ogPort }, options);
+    await socket.opened; 
+    return socket;
   } catch (e) {
-    // 忽略读取错误
-  } finally {
-    // 确保释放锁，允许垃圾回收
-    try { reader.releaseLock(); } catch {}
-    // 如果 WS 还没关，顺手关掉
-    if (webSocket.readyState === WebSocket.OPEN) webSocket.close();
+    if (env.KV) ctx.waitUntil(recordFailure(env, fallbackStr));
+    throw e;
   }
 }
 
-// ============================================================
-// 解析工具函数
-// ============================================================
+async function recordFailure(env, ipStr) {
+  if (!env.KV) return;
+  const key = `FAIL_COUNT:${ipStr}`;
+  let count = await env.KV.get(key, { type: 'text' });
+  count = count ? parseInt(count) : 0;
+  count++;
+  if (count >= MAX_FAILURES) {
+    const kvList = await env.KV.get('FALLBACK_IPS', { type: 'json' });
+    if(kvList) {
+        const newList = kvList.filter(ip => ip !== ipStr);
+        // 注意：这里删空后写入空数组，代理逻辑会自动回滚到默认
+        await env.KV.put('FALLBACK_IPS', JSON.stringify(newList));
+    }
+    await env.KV.delete(key);
+  } else {
+    await env.KV.put(key, count.toString(), { expirationTtl: 3600 });
+  }
+}
 
-// 解析目标地址，支持 conn:google.com:443 或 google.com:443
-function parseTarget(data) {
-  try {
-    // 使用正则提取，比 split 更健壮
-    // 移除 conn 或 connect 前缀
-    const clean = data.replace(/^(CONNECT|conn)[\s:]+/i, '').trim();
+// ==========================================
+// 4. 前端面板 (UI 升级)
+// ==========================================
+async function handleAdmin(request, env, isKvBound) {
+  const html = `
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <title>Proxy 节点管理</title>
+  <style>
+    :root { 
+      --p: #2563eb; --bg: #f8fafc; --white: #fff; --text: #0f172a; 
+      --red: #ef4444; --green: #22c55e; --warn: #f59e0b; 
+      --border: #e2e8f0;
+    }
+    * { box-sizing: border-box; outline:none; }
+    body { font-family: system-ui, -apple-system, sans-serif; background: var(--bg); color: var(--text); padding: 20px; max-width: 950px; margin: 0 auto; padding-bottom: 120px; }
     
-    // 匹配 host 和 port
-    const match = clean.match(/^([^:]+):(\d+)$/);
-    if (match) {
-      return { host: match[1], port: parseInt(match[2]) };
+    .card { background: var(--white); border-radius: 12px; box-shadow: 0 1px 2px rgba(0,0,0,0.05); padding: 24px; margin-bottom: 20px; border: 1px solid var(--border); }
+    
+    /* 顶部状态栏 */
+    .top-bar { display: flex; justify-content: space-between; align-items: center; margin-bottom: 15px; }
+    h1 { margin: 0; font-size: 1.5rem; display: flex; align-items: center; gap: 10px; }
+    .status-badge { font-size: 0.8rem; padding: 4px 10px; border-radius: 20px; font-weight: 600; }
+    .status-kv { background: #dcfce7; color: #166534; border: 1px solid #bbf7d0; }
+    .status-sys { background: #f1f5f9; color: #475569; border: 1px solid #cbd5e1; }
+    .status-err { background: #fee2e2; color: #991b1b; border: 1px solid #fecaca; }
+
+    textarea { width: 100%; height: 85px; padding: 12px; border: 1px solid #cbd5e1; border-radius: 8px; font-family: monospace; resize: vertical; margin-bottom: 12px; font-size: 14px; }
+    textarea:focus { border-color: var(--p); ring: 2px solid #bfdbfe; }
+    
+    /* 按钮组 */
+    .btn { padding: 8px 16px; border: none; border-radius: 6px; cursor: pointer; font-weight: 600; font-size: 13px; color: white; transition: all 0.2s; display: inline-flex; align-items: center; gap: 6px; user-select: none; }
+    .btn:hover { filter: brightness(1.05); transform: translateY(-1px); }
+    .btn:active { transform: translateY(0); }
+    .btn:disabled { opacity: 0.6; cursor: not-allowed; transform: none; }
+    
+    .btn-p { background: var(--p); }
+    .btn-r { background: var(--white); color: var(--red); border: 1px solid var(--red); }
+    .btn-r:hover { background: #fee2e2; }
+    .btn-g { background: var(--green); }
+    .btn-w { background: var(--warn); color: white; }
+    .btn-clean-red { background: var(--red); color: white; }
+    .btn-s { background: #64748b; }
+
+    .toolbar { display: flex; flex-wrap: wrap; gap: 10px; justify-content: space-between; align-items: center; }
+    .tools-left { display: flex; gap: 8px; flex-wrap: wrap; }
+
+    /* 列表格栅 */
+    .grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(280px, 1fr)); gap: 12px; margin-top: 15px; }
+    
+    .item { 
+      background: #fff; border: 1px solid var(--border); border-radius: 8px; padding: 12px; 
+      display: flex; flex-direction: column; gap: 8px; position: relative; transition: all 0.2s;
     }
-    // 备用逻辑：如果只是 split
-    const arr = clean.split(':');
-    if (arr.length >= 2) {
-       return { host: arr[0], port: parseInt(arr[1]) };
+    .item:hover { border-color: #94a3b8; box-shadow: 0 4px 6px -1px rgba(0,0,0,0.1); }
+    .item.deleted { opacity: 0; transform: scale(0.9); pointer-events: none; }
+    
+    .item-top { display: flex; justify-content: space-between; align-items: flex-start; }
+    .ip-txt { font-family: monospace; font-weight: 600; font-size: 1rem; color: #334155; }
+    
+    .del-btn { background: transparent; border: none; color: #cbd5e1; cursor: pointer; font-size: 1.4rem; line-height: 1; padding: 0 4px; }
+    .del-btn:hover { color: var(--red); }
+
+    .status-row { display: flex; align-items: center; gap: 8px; min-height: 22px; font-size: 0.85rem; }
+    
+    /* 标签定义 */
+    .tag { padding: 2px 6px; border-radius: 4px; font-size: 0.75rem; font-weight: 700; border: 1px solid transparent; }
+    .tag.cf { background: #dbeafe; color: var(--p); border-color: #bfdbfe; }
+    .tag.nocf { background: #fee2e2; color: var(--red); border-color: #fecaca; }
+    
+    .lat { font-family: monospace; color: white; }
+    .lat.ok { background: var(--green); }     /* <150 */
+    .lat.mid { background: var(--warn); }     /* 150-300 */
+    .lat.bad { background: var(--red); }      /* >300 */
+    .lat.err { background: #94a3b8; }
+
+    /* Toast */
+    .toast-box { position: fixed; top: 20px; left: 50%; transform: translateX(-50%); z-index: 999; display: flex; flex-direction: column; gap: 8px; pointer-events: none; }
+    .toast { background: rgba(0,0,0,0.8); color: white; padding: 10px 20px; border-radius: 50px; font-size: 0.9rem; backdrop-filter: blur(4px); animation: slideIn 0.3s forwards; box-shadow: 0 5px 15px rgba(0,0,0,0.2); display: flex; align-items: center; gap: 8px; }
+    .toast.error { background: rgba(220, 38, 38, 0.9); }
+    @keyframes slideIn { from { opacity:0; transform: translateY(-20px); } to { opacity:1; transform: translateY(0); } }
+
+    /* Progress */
+    .progress { height: 3px; background: #f1f5f9; width: 100%; margin-top: 15px; border-radius: 2px; overflow: hidden; display: none; }
+    .bar { height: 100%; background: var(--p); width: 0; transition: width 0.2s; }
+  </style>
+</head>
+<body>
+
+<div class="toast-box" id="toastBox"></div>
+
+<div class="card">
+  <div class="top-bar">
+    <h1>节点管理 <span id="sourceBadge" class="status-badge status-sys">检测中...</span></h1>
+    <span style="font-size:0.9rem; color:#64748b;" id="count">0 个节点</span>
+  </div>
+
+  <textarea id="input" placeholder="在此处粘贴节点 (IP 或 域名)...&#10;支持批量，自动去重，自动修正格式"></textarea>
+  
+  <div class="toolbar">
+    <button class="btn btn-p" id="addBtn" onclick="batchAdd()">➕ 批量添加</button>
+    <button class="btn btn-r" id="resetBtn" onclick="resetDefault()">⚠️ 清空重置</button>
+  </div>
+</div>
+
+<div class="card">
+  <div class="toolbar">
+    <div class="tools-left">
+      <button class="btn btn-g" id="testBtn" onclick="runAllTests()">⚡ 全部测速</button>
+      <button class="btn btn-clean-red" onclick="clearFailed()">🧹 删除无效</button>
+      <button class="btn btn-w" onclick="clearSlow()">🐢 删除慢速 (>300ms)</button>
+    </div>
+    <button class="btn btn-s" onclick="initList()">🔄 刷新列表</button>
+  </div>
+  
+  <div class="progress" id="pBar"><div class="bar" id="pFill"></div></div>
+  <div class="grid" id="grid"></div>
+</div>
+
+<script>
+  const TOKEN = "${TOKEN}";
+  const API = "/api";
+  const IS_KV = ${isKvBound}; // 后端注入状态
+
+  // === 工具函数 ===
+  function toast(msg, type = 'info') {
+    const box = document.getElementById('toastBox');
+    const div = document.createElement('div');
+    div.className = \`toast \${type === 'error' ? 'error' : ''}\`;
+    div.innerHTML = type === 'error' ? '❌ ' + msg : '✅ ' + msg;
+    box.appendChild(div);
+    setTimeout(() => { div.style.opacity = '0'; setTimeout(() => div.remove(), 300); }, 3000);
+  }
+
+  // === 核心逻辑 ===
+  let currentSource = '';
+
+  async function initList() {
+    const grid = document.getElementById('grid');
+    const badge = document.getElementById('sourceBadge');
+    
+    grid.innerHTML = '<div style="color:#94a3b8; padding:20px;">正在加载配置...</div>';
+    
+    try {
+      const res = await fetch(\`\${API}/list?token=\${TOKEN}&t=\${Date.now()}\`);
+      const data = await res.json();
+      
+      // 更新状态徽章
+      currentSource = data.source;
+      if (data.source === 'kv') {
+        badge.className = 'status-badge status-kv';
+        badge.innerText = '正在使用 KV 数据';
+        setReadOnly(false);
+      } else if (data.source === 'kv_empty') {
+        badge.className = 'status-badge status-sys';
+        badge.innerText = 'KV 为空 (使用默认兜底)';
+        setReadOnly(false);
+      } else if (data.source === 'system') {
+        badge.className = 'status-badge status-err';
+        badge.innerText = 'KV 未绑定 (仅读默认)';
+        setReadOnly(true); // 禁止写入
+      }
+
+      render(data.ips);
+    } catch(e) {
+      grid.innerHTML = '<div style="color:var(--red)">加载失败，请检查网络</div>';
     }
-    return null;
-  } catch (e) { return null; }
+  }
+
+  function setReadOnly(readonly) {
+    document.getElementById('addBtn').disabled = readonly;
+    document.getElementById('resetBtn').disabled = readonly;
+    if(readonly) {
+        document.getElementById('input').placeholder = "当前 Worker 未绑定 KV，无法添加自定义节点。请先去 Cloudflare 后台绑定。";
+        document.getElementById('input').disabled = true;
+    }
+  }
+
+  function render(list) {
+    const grid = document.getElementById('grid');
+    document.getElementById('count').innerText = list.length + ' 个节点';
+    grid.innerHTML = '';
+
+    if (list.length === 0) {
+      grid.innerHTML = '<div style="grid-column:1/-1; text-align:center; padding:30px; color:#cbd5e1;">列表为空<br><span style="font-size:0.8rem">添加节点后将覆盖系统默认列表</span></div>';
+      return;
+    }
+
+    list.forEach(ip => {
+      const id = 'item-' + ip.replace(/[^a-zA-Z0-9]/g, '');
+      const div = document.createElement('div');
+      div.className = 'item';
+      div.id = id;
+      div.dataset.ip = ip;
+      div.innerHTML = \`
+        <div class="item-top">
+          <span class="ip-txt">\${ip}</span>
+          <button class="del-btn" onclick="deleteItem('\${ip}', '\${id}')">×</button>
+        </div>
+        <div class="status-row" id="status-\${id}">
+          <span style="color:#cbd5e1">待测速...</span>
+        </div>
+      \`;
+      grid.appendChild(div);
+    });
+  }
+
+  // === 增删改 ===
+
+  async function batchAdd() {
+    if (!IS_KV) return toast('未绑定 KV，无法操作', 'error');
+    const input = document.getElementById('input');
+    const raw = input.value;
+    if (!raw.trim()) return toast('内容为空', 'error');
+
+    const lines = raw.split(/[\\n,\\s]+/);
+    const valid = new Set();
+    lines.forEach(l => {
+      let s = l.trim().replace(/^https?:\\/\\//, '').split('/')[0];
+      if (s) {
+        if (!s.includes(':')) s += ':443';
+        valid.add(s);
+      }
+    });
+
+    if (valid.size === 0) return toast('无有效格式', 'error');
+
+    try {
+      const res = await fetch(\`\${API}/batch-add?token=\${TOKEN}\`, {
+        method: 'POST',
+        headers: {'Content-Type': 'application/json'},
+        body: JSON.stringify({ ips: Array.from(valid) })
+      });
+      if (res.ok) {
+        toast(\`添加 \${valid.size} 个节点\`);
+        input.value = '';
+        initList();
+      }
+    } catch(e) { toast('添加失败', 'error'); }
+  }
+
+  async function deleteItem(ip, domId) {
+    if (!IS_KV) return toast('无法删除默认列表', 'error');
+    const el = document.getElementById(domId);
+    if(el) { el.classList.add('deleted'); setTimeout(() => el.remove(), 200); }
+    
+    // 乐观更新，不等待
+    fetch(\`\${API}/del?token=\${TOKEN}\`, {
+        method: 'POST',
+        body: JSON.stringify({ ip })
+    });
+    toast('已删除');
+  }
+
+  async function resetDefault() {
+    if (!IS_KV) return;
+    if(!confirm('确定清空所有自定义数据？')) return;
+    await fetch(\`\${API}/reset?token=\${TOKEN}\`, { method: 'POST' });
+    initList();
+  }
+
+  // === 测速与清理 ===
+
+  let isTesting = false;
+
+  async function runAllTests() {
+    if(isTesting) return toast('正在测速中...', 'error');
+    const items = document.querySelectorAll('.item');
+    if(items.length === 0) return toast('没有可测节点', 'error');
+
+    isTesting = true;
+    const btn = document.getElementById('testBtn');
+    btn.disabled = true; btn.innerText = '测速中...';
+    
+    const pBar = document.getElementById('pBar');
+    const pFill = document.getElementById('pFill');
+    pBar.style.display = 'block'; pFill.style.width = '0';
+
+    const ips = Array.from(items).map(el => ({ ip: el.dataset.ip, id: el.id }));
+    let doneCount = 0;
+
+    // 并发池
+    const workers = [];
+    for(let i=0; i<3; i++) workers.push((async () => {
+      while(ips.length > 0) {
+        const task = ips.shift();
+        if(!document.getElementById(task.id)) continue;
+        await testSingle(task.ip, task.id);
+        doneCount++;
+        pFill.style.width = \`\${(doneCount / items.length) * 100}%\`;
+      }
+    })());
+
+    await Promise.all(workers);
+    
+    isTesting = false;
+    btn.disabled = false; btn.innerText = '⚡ 全部测速';
+    setTimeout(() => { pBar.style.display = 'none'; }, 600);
+    toast('测速完成');
+  }
+
+  async function testSingle(ip, domId) {
+    const row = document.getElementById('status-' + domId);
+    if(!row) return;
+    row.innerHTML = '<span style="color:var(--p)">...</span>';
+    
+    try {
+      const res = await fetch(\`\${API}/test-single?token=\${TOKEN}&ip=\${ip}\`);
+      const data = await res.json();
+      
+      // DOM 再次检查
+      if(!document.getElementById(domId)) return;
+
+      if (data.success) {
+        let latClass = 'ok';
+        if (data.latency > 150) latClass = 'mid';
+        if (data.latency > 300) latClass = 'bad'; // >300 标红
+
+        const cfTag = data.is_cf 
+          ? '<span class="tag cf">CF</span>' 
+          : '<span class="tag nocf">非CF</span>';
+        
+        row.innerHTML = \`<span class="tag lat \${latClass}">\${data.latency} ms</span> \${cfTag}\`;
+      } else {
+        let msg = '失败';
+        if (data.msg.includes('TIMEOUT')) msg = '超时';
+        if (data.msg.includes('EMPTY')) msg = '无响应';
+        row.innerHTML = \`<span class="tag lat bad">\${msg}</span>\`;
+      }
+    } catch(e) {
+      if(row) row.innerHTML = '<span class="tag lat err">API错</span>';
+    }
+  }
+
+  // === 批量清理 ===
+
+  async function clearFailed() {
+    if (!IS_KV) return toast('无法操作默认列表', 'error');
+    // 查找 Bad 标签 或 非CF 标签
+    const badNodes = Array.from(document.querySelectorAll('.item')).filter(el => {
+      return el.querySelector('.lat.bad') || el.querySelector('.tag.nocf');
+    });
+
+    if (badNodes.length === 0) return toast('无无效节点', 'info');
+    if (!confirm(\`删除 \${badNodes.length} 个无效/高延迟节点？\`)) return;
+
+    const ips = badNodes.map(el => el.dataset.ip);
+    await doBatchDel(ips, badNodes);
+  }
+
+  async function clearSlow() {
+    if (!IS_KV) return toast('无法操作默认列表', 'error');
+    const thresholdStr = prompt("输入延迟阈值 (ms)，大于此值将被删除:", "300");
+    if (!thresholdStr) return;
+    const threshold = parseInt(thresholdStr);
+
+    const slowNodes = [];
+    document.querySelectorAll('.item').forEach(el => {
+      const latTag = el.querySelector('.lat');
+      if (latTag) {
+        const ms = parseInt(latTag.innerText);
+        if (!isNaN(ms) && ms > threshold) slowNodes.push(el);
+      }
+    });
+
+    if (slowNodes.length === 0) return toast('未发现慢速节点', 'info');
+    
+    const ips = slowNodes.map(el => el.dataset.ip);
+    await doBatchDel(ips, slowNodes);
+  }
+
+  async function doBatchDel(ips, nodes) {
+    nodes.forEach(el => {
+      el.classList.add('deleted');
+      setTimeout(() => el.remove(), 300);
+    });
+
+    try {
+      await fetch(\`\${API}/batch-del?token=\${TOKEN}\`, {
+        method: 'POST',
+        headers: {'Content-Type': 'application/json'},
+        body: JSON.stringify({ ips })
+      });
+      toast(\`清理了 \${ips.length} 个节点\`);
+    } catch(e) { toast('清理请求失败', 'error'); }
+  }
+
+  // 启动
+  initList();
+
+</script>
+</body>
+</html>
+  `;
+  return new Response(html, { headers: { 'Content-Type': 'text/html;charset=UTF-8' } });
 }
 
-// 解析优选 IP 地址
-function parseAddr(str) {
-  const lastColon = str.lastIndexOf(':');
-  // IPv6 或 无端口的情况
-  if (lastColon === -1) return { host: str, port: undefined };
-  return {
-    host: str.substring(0, lastColon),
-    port: parseInt(str.substring(lastColon + 1))
-  };
+// ==========================================
+// 5. 辅助工具
+// ==========================================
+async function wrapPromise(p) { const s = await p; await s.opened; return s; }
+async function pumpRemoteToWs(r, w) {
+  try { while(true) { const {done,value} = await r.read(); if(done)break; if(w.readyState===1)w.send(value); else break; } } 
+  catch(e){} finally { try{r.releaseLock()}catch{}; if(w.readyState===1)w.close(); }
 }
+function parseTarget(d) {
+  try { const m=d.replace(/^(CONNECT|conn)[\s:]+/i,'').trim().match(/^([^:]+):(\d+)$/); return m?{host:m[1],port:parseInt(m[2])}:(d.includes(':')?{host:d.split(':')[0],port:parseInt(d.split(':')[1])}:null); } catch{return null}
+}
+function parseAddr(s) { const i=s.lastIndexOf(':'); return i===-1?{host:s,port:undefined}:{host:s.substring(0,i),port:parseInt(s.substring(i+1))}; }
