@@ -1,14 +1,29 @@
 import { connect } from 'cloudflare:sockets';
 
 // ==========================================
-// 1. 配置区域
+// 1. 核心配置 (完整恢复你的原始列表)
 // ==========================================
-
-// 系统默认兜底列表 (仅当 KV 为空或未绑定时用于代理连接，不干扰管理面板)
-const DEFAULT_FALLBACK_IPS = [
+// 当 KV 为空、未绑定或出错时，Worker 会自动使用这个列表作为兜底
+// 确保任何情况下都能连接上
+const ORIGINAL_FALLBACK_IPS = [
   'tw.881288.xyz:443',
   '47.242.191.41:2056',
   '220.128.110.108:43',
+  '115.94.122.118:50001',
+  'as.ezawa.dpdns.org:443',
+  '360tw1.ihom.eu.org:443',
+  '360tw2.ihom.eu.org:443',
+  'all.ai9527.top:443',
+  '443-wrt-yx.888687.xyz:443',
+  'yxip.now.cc:443',
+  'bpb.yousef.isegaro.com:443',
+  'cip.tronbank.site:443',
+  'kr.cmliu.cloudns.org.cdn.cloudflare.net:443',
+  'proxyip.cmliussss.net:443',
+  'proxyip.fxxk.dedyn.io:443',
+  'nezha.lzj.pp.ua:443',
+  'sg.881288.xyz:443',
+  'sjc.o00o.ooo:443',
   '193.122.114.82:443'
 ];
 
@@ -23,21 +38,17 @@ export default {
     try {
       const url = new URL(request.url);
       const upgradeHeader = request.headers.get('Upgrade');
-      
-      // 全局检查 KV 状态
-      const isKvBound = !!env.KV;
+      const isKvBound = !!(env && env.KV);
 
-      // 1. 管理面板
-      if (url.pathname === '/admin') {
-        return handleAdmin(request, env, isKvBound);
-      }
+      // ==========================================
+      // 管理面板 & API
+      // ==========================================
+      if (url.pathname === '/admin') return handleAdmin(request, env, isKvBound);
+      if (url.pathname.startsWith('/api/')) return handleApi(request, env, isKvBound);
 
-      // 2. API 接口
-      if (url.pathname.startsWith('/api/')) {
-        return handleApi(request, env, isKvBound);
-      }
-
-      // 3. WebSocket 代理
+      // ==========================================
+      // WebSocket 代理 (核心连接逻辑)
+      // ==========================================
       if (!upgradeHeader || upgradeHeader.toLowerCase() !== 'websocket') {
         return new Response('Worker is running.', { status: 200 });
       }
@@ -66,169 +77,7 @@ export default {
 };
 
 // ==========================================
-// 2. API 接口 (逻辑修复)
-// ==========================================
-async function handleApi(request, env, isKvBound) {
-  const url = new URL(request.url);
-  const token = url.searchParams.get('token');
-  
-  if (token !== TOKEN) return new Response(JSON.stringify({ error: 'Unauthorized' }), { status: 401 });
-
-  const headers = { 'Content-Type': 'application/json', 'Cache-Control': 'no-store' };
-
-  // 获取列表：明确区分 KV 和 Default
-  if (url.pathname === '/api/list') {
-    if (!isKvBound) {
-      return new Response(JSON.stringify({ 
-        source: 'system', 
-        ips: DEFAULT_FALLBACK_IPS, 
-        msg: 'KV 未绑定' 
-      }), { headers });
-    }
-
-    // 读取 KV
-    const kvData = await env.KV.get('FALLBACK_IPS', { type: 'json' });
-    
-    if (!kvData || !Array.isArray(kvData) || kvData.length === 0) {
-      // KV 绑定了但为空
-      return new Response(JSON.stringify({ 
-        source: 'kv_empty', 
-        ips: [], 
-        msg: 'KV 为空' 
-      }), { headers });
-    }
-
-    // KV 有数据
-    return new Response(JSON.stringify({ 
-      source: 'kv', 
-      ips: kvData, 
-      msg: 'KV 数据' 
-    }), { headers });
-  }
-
-  // 测速接口
-  if (url.pathname === '/api/test-single') {
-    const ip = url.searchParams.get('ip');
-    if(!ip) return new Response(JSON.stringify({ status: 'fail', msg: '无IP' }), { headers });
-    const result = await dualTestIp(ip);
-    return new Response(JSON.stringify(result), { headers });
-  }
-
-  // 写操作 (必须绑定 KV)
-  if (!isKvBound) {
-    return new Response(JSON.stringify({ error: 'KV_MISSING', msg: '未绑定 KV 无法写入' }), { status: 500 });
-  }
-
-  const currentList = (await env.KV.get('FALLBACK_IPS', { type: 'json' })) || [];
-
-  if (request.method === 'POST') {
-    // 批量添加
-    if (url.pathname === '/api/batch-add') {
-      const body = await request.json();
-      const combined = new Set([...currentList, ...(body.ips || [])]);
-      await env.KV.put('FALLBACK_IPS', JSON.stringify(Array.from(combined)));
-      return new Response(JSON.stringify({ status: 'ok', count: combined.size }), { headers });
-    }
-    
-    // 删除单个
-    if (url.pathname === '/api/del') {
-      const body = await request.json();
-      const newList = currentList.filter(i => i !== body.ip);
-      await env.KV.put('FALLBACK_IPS', JSON.stringify(newList));
-      await env.KV.delete(`FAIL_COUNT:${body.ip}`);
-      return new Response(JSON.stringify({ status: 'ok' }), { headers });
-    }
-
-    // 批量删除
-    if (url.pathname === '/api/batch-del') {
-      const body = await request.json();
-      const ipsToDelete = new Set(body.ips || []);
-      const newList = currentList.filter(ip => !ipsToDelete.has(ip));
-      await env.KV.put('FALLBACK_IPS', JSON.stringify(newList));
-      return new Response(JSON.stringify({ status: 'ok', left: newList.length }), { headers });
-    }
-    
-    // 重置
-    if (url.pathname === '/api/reset') {
-      await env.KV.delete('FALLBACK_IPS');
-      return new Response(JSON.stringify({ status: 'reset' }), { headers });
-    }
-  }
-  return new Response('404', { status: 404 });
-}
-
-// === 高精度双重测速 ===
-async function dualTestIp(ipStr) {
-  // 第一次测试
-  const r1 = await performSingleTest(ipStr);
-  if (!r1.success) return r1; 
-
-  // 间隔 150ms 第二次
-  await new Promise(r => setTimeout(r, 150));
-  const r2 = await performSingleTest(ipStr);
-
-  // 计算平均延迟
-  const avgLatency = Math.round((r1.latency + (r2.success ? r2.latency : r1.latency)) / 2);
-  
-  return {
-    status: 'ok',
-    success: true,
-    latency: avgLatency,
-    is_cf: r1.is_cf,
-    http_code: r1.http_code,
-    msg: 'OK'
-  };
-}
-
-async function performSingleTest(ipStr) {
-  const { host, port } = parseAddr(ipStr);
-  const finalPort = port || 443;
-  let socket;
-  const start = Date.now();
-
-  try {
-    // 1. TCP 连接 (2秒超时，提高灵敏度)
-    socket = connect({ hostname: host, port: finalPort }, { secureTransport: 'off', allowHalfOpen: false });
-    const timeoutPromise = new Promise((_, reject) => setTimeout(() => reject(new Error('TIMEOUT')), 2000));
-    await Promise.race([socket.opened, timeoutPromise]);
-    
-    const tcpTime = Date.now() - start;
-
-    // 2. HTTP 验证
-    const writer = socket.writable.getWriter();
-    const reader = socket.readable.getReader();
-    // 增加 User-Agent 和 Close
-    const req = `HEAD / HTTP/1.1\r\nHost: www.cloudflare.com\r\nUser-Agent: CF-Test-Worker\r\nConnection: close\r\n\r\n`;
-    
-    await writer.write(new TextEncoder().encode(req));
-    
-    // 读取响应 (1.5秒超时)
-    const readTimeout = new Promise((_, reject) => setTimeout(() => reject(new Error('READ_TIMEOUT')), 1500));
-    const { value, done } = await Promise.race([reader.read(), readTimeout]);
-    
-    writer.releaseLock();
-    reader.releaseLock();
-    socket.close();
-
-    if (done || !value) throw new Error('EMPTY_RESPONSE');
-    
-    const text = new TextDecoder().decode(value);
-    const isCf = /Server:\s*cloudflare/i.test(text);
-    
-    // 提取状态码
-    const statusMatch = text.match(/HTTP\/1\.\d (\d+)/);
-    const statusCode = statusMatch ? parseInt(statusMatch[1]) : 0;
-
-    return { success: true, latency: tcpTime, is_cf: isCf, http_code: statusCode };
-
-  } catch (e) {
-    if(socket) try{socket.close()}catch{}
-    return { success: false, msg: e.message, latency: -1 };
-  }
-}
-
-// ==========================================
-// 3. WebSocket 代理 (保持稳定逻辑)
+// 2. 核心连接逻辑 (保持你“能连上”的那版逻辑)
 // ==========================================
 async function handleSession(webSocket, env, ctx) {
   let remoteSocket = null;
@@ -249,36 +98,56 @@ async function handleSession(webSocket, env, ctx) {
   webSocket.addEventListener('message', async (event) => {
     try {
       const data = event.data;
+
       if (data instanceof ArrayBuffer) {
-        if (isConnected && writer) writer.write(new Uint8Array(data)).catch(close);
+        if (isConnected && writer) {
+          writer.write(new Uint8Array(data)).catch(close);
+        }
         return;
       }
+
       if (!isConnected && typeof data === 'string' && (data.includes('CONNECT') || data.includes('conn'))) {
         const parts = parseTarget(data);
-        if (!parts) return close();
+        if (!parts) {
+          webSocket.send('ERROR: Invalid target');
+          return close();
+        }
+
         remoteSocket = await raceConnect(parts.host, parts.port, env, ctx);
-        if (!remoteSocket) return close();
+        
+        if (!remoteSocket) {
+          webSocket.send('ERROR: Connection failed');
+          return close();
+        }
+
         isConnected = true;
         writer = remoteSocket.writable.getWriter();
         reader = remoteSocket.readable.getReader();
         webSocket.send('CONNECTED');
         pumpRemoteToWs(reader, webSocket).catch(close);
       }
-    } catch (err) { close(); }
+    } catch (err) {
+      close();
+    }
   });
+
   webSocket.addEventListener('close', close);
   webSocket.addEventListener('error', close);
 }
 
+// 竞速连接：优先从 KV 取，取不到用默认列表
 async function raceConnect(host, port, env, ctx) {
   const tasks = [];
   const options = { secureTransport: 'off', allowHalfOpen: false, noDelay: true };
+
+  // 1. 直连任务
   tasks.push(wrapPromise(connect({ hostname: host, port: port }, options)));
+
+  // 2. 优选 IP 任务
+  let fallbackList = ORIGINAL_FALLBACK_IPS;
   
-  // 代理逻辑：如果 KV 有就用 KV，没有就用默认
-  // 这里直接读取 KV，不做 API 那样的复杂判断，追求速度
-  let fallbackList = DEFAULT_FALLBACK_IPS;
-  if (env.KV) {
+  // 尝试读取 KV，如果成功则替换默认列表
+  if (env && env.KV) {
     try {
       const kvList = await env.KV.get('FALLBACK_IPS', { type: 'json' });
       if (Array.isArray(kvList) && kvList.length > 0) {
@@ -287,10 +156,15 @@ async function raceConnect(host, port, env, ctx) {
     } catch(e) {}
   }
 
+  // 随机取一个 IP
   const fallbackStr = fallbackList[Math.floor(Math.random() * fallbackList.length)];
   tasks.push(wrapPromise(connectToFallback(host, port, fallbackStr, options, env, ctx)));
   
-  try { return await Promise.any(tasks); } catch { return null; }
+  try {
+    return await Promise.any(tasks);
+  } catch (err) {
+    return null;
+  }
 }
 
 async function connectToFallback(ogHost, ogPort, fallbackStr, options, env, ctx) {
@@ -300,7 +174,9 @@ async function connectToFallback(ogHost, ogPort, fallbackStr, options, env, ctx)
     await socket.opened; 
     return socket;
   } catch (e) {
-    if (env.KV) ctx.waitUntil(recordFailure(env, fallbackStr));
+    if (env && env.KV) {
+        ctx.waitUntil(recordFailure(env, fallbackStr));
+    }
     throw e;
   }
 }
@@ -313,9 +189,8 @@ async function recordFailure(env, ipStr) {
   count++;
   if (count >= MAX_FAILURES) {
     const kvList = await env.KV.get('FALLBACK_IPS', { type: 'json' });
-    if(kvList) {
+    if(kvList && Array.isArray(kvList)) {
         const newList = kvList.filter(ip => ip !== ipStr);
-        // 注意：这里删空后写入空数组，代理逻辑会自动回滚到默认
         await env.KV.put('FALLBACK_IPS', JSON.stringify(newList));
     }
     await env.KV.delete(key);
@@ -325,7 +200,150 @@ async function recordFailure(env, ipStr) {
 }
 
 // ==========================================
-// 4. 前端面板 (UI 升级)
+// 3. API 接口 (恢复高级测速 API)
+// ==========================================
+async function handleApi(request, env, isKvBound) {
+  const url = new URL(request.url);
+  const token = url.searchParams.get('token');
+  
+  if (token !== TOKEN) return new Response(JSON.stringify({ error: 'Unauthorized' }), { status: 401 });
+
+  const headers = { 'Content-Type': 'application/json', 'Cache-Control': 'no-store' };
+
+  // 获取列表
+  if (url.pathname === '/api/list') {
+    if (!isKvBound) {
+      return new Response(JSON.stringify({ 
+        source: 'system', 
+        ips: ORIGINAL_FALLBACK_IPS, 
+        msg: 'KV 未绑定' 
+      }), { headers });
+    }
+
+    const kvData = await env.KV.get('FALLBACK_IPS', { type: 'json' });
+    if (!kvData || !Array.isArray(kvData) || kvData.length === 0) {
+      return new Response(JSON.stringify({ 
+        source: 'kv_empty', 
+        ips: [], 
+        msg: 'KV 为空' 
+      }), { headers });
+    }
+
+    return new Response(JSON.stringify({ 
+      source: 'kv', 
+      ips: kvData, 
+      msg: 'KV 数据' 
+    }), { headers });
+  }
+
+  // 高级双重测速 API
+  if (url.pathname === '/api/test-single') {
+    const ip = url.searchParams.get('ip');
+    if(!ip) return new Response(JSON.stringify({ status: 'fail', msg: '无IP' }), { headers });
+    const result = await dualTestIp(ip);
+    return new Response(JSON.stringify(result), { headers });
+  }
+
+  // 写操作
+  if (!isKvBound) {
+    return new Response(JSON.stringify({ error: 'KV_MISSING', msg: '未绑定 KV' }), { status: 500 });
+  }
+
+  const currentList = (await env.KV.get('FALLBACK_IPS', { type: 'json' })) || [];
+
+  if (request.method === 'POST') {
+    if (url.pathname === '/api/batch-add') {
+      const body = await request.json();
+      const combined = new Set([...currentList, ...(body.ips || [])]);
+      await env.KV.put('FALLBACK_IPS', JSON.stringify(Array.from(combined)));
+      return new Response(JSON.stringify({ status: 'ok', count: combined.size }), { headers });
+    }
+    if (url.pathname === '/api/del') {
+      const body = await request.json();
+      const newList = currentList.filter(i => i !== body.ip);
+      await env.KV.put('FALLBACK_IPS', JSON.stringify(newList));
+      await env.KV.delete(`FAIL_COUNT:${body.ip}`);
+      return new Response(JSON.stringify({ status: 'ok' }), { headers });
+    }
+    if (url.pathname === '/api/batch-del') {
+      const body = await request.json();
+      const ipsToDelete = new Set(body.ips || []);
+      const newList = currentList.filter(ip => !ipsToDelete.has(ip));
+      await env.KV.put('FALLBACK_IPS', JSON.stringify(newList));
+      return new Response(JSON.stringify({ status: 'ok', left: newList.length }), { headers });
+    }
+    if (url.pathname === '/api/reset') {
+      await env.KV.delete('FALLBACK_IPS');
+      return new Response(JSON.stringify({ status: 'reset' }), { headers });
+    }
+  }
+  return new Response('404', { status: 404 });
+}
+
+// === 双重测速逻辑 ===
+async function dualTestIp(ipStr) {
+  // 1. 第一次测试
+  const r1 = await performSingleTest(ipStr);
+  if (!r1.success) return r1; 
+
+  // 2. 间隔 150ms 第二次测试
+  await new Promise(r => setTimeout(r, 150));
+  const r2 = await performSingleTest(ipStr);
+
+  // 3. 取平均值
+  const avgLatency = Math.round((r1.latency + (r2.success ? r2.latency : r1.latency)) / 2);
+  
+  return {
+    status: 'ok',
+    success: true,
+    latency: avgLatency,
+    is_cf: r1.is_cf,
+    msg: 'OK'
+  };
+}
+
+async function performSingleTest(ipStr) {
+  const { host, port } = parseAddr(ipStr);
+  let socket;
+  const start = Date.now();
+
+  try {
+    socket = connect({ hostname: host, port: port || 443 }, { secureTransport: 'off', allowHalfOpen: false });
+    // 2秒连接超时
+    const timeoutPromise = new Promise((_, reject) => setTimeout(() => reject(new Error('TIMEOUT')), 2000));
+    await Promise.race([socket.opened, timeoutPromise]);
+    
+    const tcpTime = Date.now() - start;
+
+    const writer = socket.writable.getWriter();
+    const reader = socket.readable.getReader();
+    // HTTP HEAD 请求
+    const req = `HEAD / HTTP/1.1\r\nHost: www.cloudflare.com\r\nUser-Agent: CF-Worker-Test\r\nConnection: close\r\n\r\n`;
+    await writer.write(new TextEncoder().encode(req));
+    
+    // 1.5秒读取超时
+    const readTimeout = new Promise((_, reject) => setTimeout(() => reject(new Error('READ_TIMEOUT')), 1500));
+    const { value, done } = await Promise.race([reader.read(), readTimeout]);
+    
+    writer.releaseLock();
+    reader.releaseLock();
+    socket.close();
+
+    if (done || !value) throw new Error('EMPTY_RESPONSE');
+    
+    const text = new TextDecoder().decode(value);
+    const isCf = /Server:\s*cloudflare/i.test(text);
+
+    return { success: true, latency: tcpTime, is_cf: isCf };
+
+  } catch (e) {
+    if(socket) try{socket.close()}catch{}
+    return { success: false, msg: e.message, latency: -1 };
+  }
+}
+
+// ==========================================
+// 4. 管理面板 (恢复高级 UI)
 // ==========================================
 async function handleAdmin(request, env, isKvBound) {
   const html = `
@@ -357,7 +375,6 @@ async function handleAdmin(request, env, isKvBound) {
     textarea { width: 100%; height: 85px; padding: 12px; border: 1px solid #cbd5e1; border-radius: 8px; font-family: monospace; resize: vertical; margin-bottom: 12px; font-size: 14px; }
     textarea:focus { border-color: var(--p); ring: 2px solid #bfdbfe; }
     
-    /* 按钮组 */
     .btn { padding: 8px 16px; border: none; border-radius: 6px; cursor: pointer; font-weight: 600; font-size: 13px; color: white; transition: all 0.2s; display: inline-flex; align-items: center; gap: 6px; user-select: none; }
     .btn:hover { filter: brightness(1.05); transform: translateY(-1px); }
     .btn:active { transform: translateY(0); }
@@ -374,7 +391,6 @@ async function handleAdmin(request, env, isKvBound) {
     .toolbar { display: flex; flex-wrap: wrap; gap: 10px; justify-content: space-between; align-items: center; }
     .tools-left { display: flex; gap: 8px; flex-wrap: wrap; }
 
-    /* 列表格栅 */
     .grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(280px, 1fr)); gap: 12px; margin-top: 15px; }
     
     .item { 
@@ -392,24 +408,21 @@ async function handleAdmin(request, env, isKvBound) {
 
     .status-row { display: flex; align-items: center; gap: 8px; min-height: 22px; font-size: 0.85rem; }
     
-    /* 标签定义 */
     .tag { padding: 2px 6px; border-radius: 4px; font-size: 0.75rem; font-weight: 700; border: 1px solid transparent; }
     .tag.cf { background: #dbeafe; color: var(--p); border-color: #bfdbfe; }
     .tag.nocf { background: #fee2e2; color: var(--red); border-color: #fecaca; }
     
     .lat { font-family: monospace; color: white; }
-    .lat.ok { background: var(--green); }     /* <150 */
-    .lat.mid { background: var(--warn); }     /* 150-300 */
-    .lat.bad { background: var(--red); }      /* >300 */
+    .lat.ok { background: var(--green); }     
+    .lat.mid { background: var(--warn); }     
+    .lat.bad { background: var(--red); }      
     .lat.err { background: #94a3b8; }
 
-    /* Toast */
     .toast-box { position: fixed; top: 20px; left: 50%; transform: translateX(-50%); z-index: 999; display: flex; flex-direction: column; gap: 8px; pointer-events: none; }
     .toast { background: rgba(0,0,0,0.8); color: white; padding: 10px 20px; border-radius: 50px; font-size: 0.9rem; backdrop-filter: blur(4px); animation: slideIn 0.3s forwards; box-shadow: 0 5px 15px rgba(0,0,0,0.2); display: flex; align-items: center; gap: 8px; }
     .toast.error { background: rgba(220, 38, 38, 0.9); }
     @keyframes slideIn { from { opacity:0; transform: translateY(-20px); } to { opacity:1; transform: translateY(0); } }
 
-    /* Progress */
     .progress { height: 3px; background: #f1f5f9; width: 100%; margin-top: 15px; border-radius: 2px; overflow: hidden; display: none; }
     .bar { height: 100%; background: var(--p); width: 0; transition: width 0.2s; }
   </style>
@@ -449,9 +462,8 @@ async function handleAdmin(request, env, isKvBound) {
 <script>
   const TOKEN = "${TOKEN}";
   const API = "/api";
-  const IS_KV = ${isKvBound}; // 后端注入状态
+  const IS_KV = ${isKvBound}; 
 
-  // === 工具函数 ===
   function toast(msg, type = 'info') {
     const box = document.getElementById('toastBox');
     const div = document.createElement('div');
@@ -461,7 +473,6 @@ async function handleAdmin(request, env, isKvBound) {
     setTimeout(() => { div.style.opacity = '0'; setTimeout(() => div.remove(), 300); }, 3000);
   }
 
-  // === 核心逻辑 ===
   let currentSource = '';
 
   async function initList() {
@@ -474,7 +485,6 @@ async function handleAdmin(request, env, isKvBound) {
       const res = await fetch(\`\${API}/list?token=\${TOKEN}&t=\${Date.now()}\`);
       const data = await res.json();
       
-      // 更新状态徽章
       currentSource = data.source;
       if (data.source === 'kv') {
         badge.className = 'status-badge status-kv';
@@ -487,7 +497,7 @@ async function handleAdmin(request, env, isKvBound) {
       } else if (data.source === 'system') {
         badge.className = 'status-badge status-err';
         badge.innerText = 'KV 未绑定 (仅读默认)';
-        setReadOnly(true); // 禁止写入
+        setReadOnly(true); 
       }
 
       render(data.ips);
@@ -534,8 +544,6 @@ async function handleAdmin(request, env, isKvBound) {
     });
   }
 
-  // === 增删改 ===
-
   async function batchAdd() {
     if (!IS_KV) return toast('未绑定 KV，无法操作', 'error');
     const input = document.getElementById('input');
@@ -573,9 +581,9 @@ async function handleAdmin(request, env, isKvBound) {
     const el = document.getElementById(domId);
     if(el) { el.classList.add('deleted'); setTimeout(() => el.remove(), 200); }
     
-    // 乐观更新，不等待
     fetch(\`\${API}/del?token=\${TOKEN}\`, {
         method: 'POST',
+        headers: {'Content-Type': 'application/json'},
         body: JSON.stringify({ ip })
     });
     toast('已删除');
@@ -587,8 +595,6 @@ async function handleAdmin(request, env, isKvBound) {
     await fetch(\`\${API}/reset?token=\${TOKEN}\`, { method: 'POST' });
     initList();
   }
-
-  // === 测速与清理 ===
 
   let isTesting = false;
 
@@ -608,7 +614,6 @@ async function handleAdmin(request, env, isKvBound) {
     const ips = Array.from(items).map(el => ({ ip: el.dataset.ip, id: el.id }));
     let doneCount = 0;
 
-    // 并发池
     const workers = [];
     for(let i=0; i<3; i++) workers.push((async () => {
       while(ips.length > 0) {
@@ -637,13 +642,12 @@ async function handleAdmin(request, env, isKvBound) {
       const res = await fetch(\`\${API}/test-single?token=\${TOKEN}&ip=\${ip}\`);
       const data = await res.json();
       
-      // DOM 再次检查
       if(!document.getElementById(domId)) return;
 
       if (data.success) {
         let latClass = 'ok';
         if (data.latency > 150) latClass = 'mid';
-        if (data.latency > 300) latClass = 'bad'; // >300 标红
+        if (data.latency > 300) latClass = 'bad'; 
 
         const cfTag = data.is_cf 
           ? '<span class="tag cf">CF</span>' 
@@ -661,11 +665,8 @@ async function handleAdmin(request, env, isKvBound) {
     }
   }
 
-  // === 批量清理 ===
-
   async function clearFailed() {
     if (!IS_KV) return toast('无法操作默认列表', 'error');
-    // 查找 Bad 标签 或 非CF 标签
     const badNodes = Array.from(document.querySelectorAll('.item')).filter(el => {
       return el.querySelector('.lat.bad') || el.querySelector('.tag.nocf');
     });
@@ -714,7 +715,6 @@ async function handleAdmin(request, env, isKvBound) {
     } catch(e) { toast('清理请求失败', 'error'); }
   }
 
-  // 启动
   initList();
 
 </script>
@@ -724,9 +724,7 @@ async function handleAdmin(request, env, isKvBound) {
   return new Response(html, { headers: { 'Content-Type': 'text/html;charset=UTF-8' } });
 }
 
-// ==========================================
-// 5. 辅助工具
-// ==========================================
+// 5. 辅助函数
 async function wrapPromise(p) { const s = await p; await s.opened; return s; }
 async function pumpRemoteToWs(r, w) {
   try { while(true) { const {done,value} = await r.read(); if(done)break; if(w.readyState===1)w.send(value); else break; } } 
