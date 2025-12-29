@@ -13,8 +13,8 @@ const TOKEN = '1';
 // 连续失败阈值 (超过此次数会被 Cron 任务删除)
 const MAX_FAILURES = 5;
 
-// 优选延迟阈值 (ms)
-const BEST_LATENCY_LIMIT = 100;
+// 家宽优先阈值 (ms)
+const HOME_LATENCY_LIMIT = 100;
 
 export default {
   async fetch(request, env, ctx) {
@@ -78,7 +78,7 @@ async function Proxy_HandleSession(webSocket, env) {
 async function Proxy_RaceConnect(host, port, env) {
   const tasks = []; const options = { secureTransport: 'off', allowHalfOpen: false, noDelay: true };
   
-  // 1. 直连 (优先级最高，竞速模式)
+  // 1. 直连
   tasks.push(Utils_WrapPromise(connect({ hostname: host, port: port }, options)));
   
   // 2. 随机兜底 IP (最后的最后保障)
@@ -91,7 +91,7 @@ async function Proxy_RaceConnect(host, port, env) {
   try { return await Promise.any(tasks); } catch (err) { return null; }
 }
 
-// === 核心修改：严格分级选路 ===
+// === 核心修改：带重试的智能连接 ===
 async function Proxy_TryKvConnect(host, port, options, env) {
   try { 
     const raw = await env.KV.get('FALLBACK_IPS', { type: 'json' }); 
@@ -103,34 +103,34 @@ async function Proxy_TryKvConnect(host, port, options, env) {
 
     // 选节点的内部函数 (支持排除已失败的IP)
     const pickNode = (excludeIp = null) => {
+        // 策略 A: 优先找 家宽且低延迟 的 (且不是刚才失败的那个)
+        const premium = validNodes.filter(n => 
+            n.info?.type === 'home' && n.lat <= HOME_LATENCY_LIMIT && n.ip !== excludeIp
+        );
+        if (premium.length > 0) return premium[Math.floor(Math.random() * premium.length)];
+
+        // 策略 B: 如果没优质的，就在所有可用里随机选 (排除已失败的)
         const candidates = validNodes.filter(n => n.ip !== excludeIp);
-        if (!candidates.length) return null;
-
-        // 策略 1: 优先找 家宽 且 延迟 <= 100ms
-        const tier1 = candidates.filter(n => n.info?.type === 'home' && n.lat <= BEST_LATENCY_LIMIT);
-        if (tier1.length > 0) return tier1[Math.floor(Math.random() * tier1.length)];
-
-        // 策略 2: 如果没有优质家宽，找 机房/未知 且 延迟 <= 100ms
-        const tier2 = candidates.filter(n => n.info?.type !== 'home' && n.lat <= BEST_LATENCY_LIMIT);
-        if (tier2.length > 0) return tier2[Math.floor(Math.random() * tier2.length)];
+        if (candidates.length > 0) return candidates[Math.floor(Math.random() * candidates.length)];
         
-        // 策略 3: 上面都没有，随机选任意可用的
-        return candidates[Math.floor(Math.random() * candidates.length)];
+        return null;
     };
 
     // --- 第一次尝试 ---
     const primaryNode = pickNode();
-    if (!primaryNode) return new Promise(()=>{}); 
+    if (!primaryNode) return new Promise(()=>{}); // 没节点可用
 
     try {
         return await Proxy_ConnectTo(host, port, primaryNode.ip, options);
     } catch (err) {
-        // --- 失败后的重试 (Retry) ---
-        // 选个新的（排除 primaryNode.ip），同样遵循 1->2->3 策略
+        // --- 失败后的预选方案 (Retry) ---
+        // 刚才选的 primaryNode 可能突然挂了，我们选个新的（exclude primaryNode.ip）
         const secondaryNode = pickNode(primaryNode.ip);
         if (secondaryNode) {
+            // 尝试连接备用节点
             return await Proxy_ConnectTo(host, port, secondaryNode.ip, options);
         }
+        // 如果没有备用节点，抛出错误让 RaceConnect 去处理兜底IP
         throw err;
     }
 
@@ -157,18 +157,14 @@ async function Cron_Job(env) {
 
   let nodes = raw.map(item => typeof item === 'string' ? { ip: item, lat: -1, fails: 0, info: {}, ts: 0 } : item);
 
-  // 随机抽取 8 个节点进行后台巡检
   const candidates = nodes.sort(() => Math.random() - 0.5).slice(0, 8);
   
   await Promise.all(candidates.map(async (node) => {
-    // 巡检时，如果已有 info，传入以避免重复查询 API
-    const res = await Admin_SingleTest(node.ip, node.info);
+    const res = await Admin_SingleTest(node.ip, false);
     if (res.success) {
       node.lat = res.latency;
       node.fails = 0;
       node.ts = Date.now();
-      // 如果 Geo 信息更新了 (比如之前是空的)，合并进去
-      if(res.country) node.info = { country: res.country, isp: res.isp, type: res.type };
     } else {
       node.lat = -1;
       node.fails = (node.fails || 0) + 1;
@@ -208,27 +204,18 @@ async function Admin_Api(request, env, isKvBound) {
     return new Response(JSON.stringify({ source: 'kv', nodes: normalized }), { headers });
   }
 
-  // === 修改：获取现有节点信息，用于避免重复 Geo 查询 ===
-  let currentList = [];
-  if (isKvBound) {
-      currentList = (await env.KV.get('FALLBACK_IPS', { type: 'json' })) || [];
-      currentList = currentList.map(item => typeof item === 'string' ? { ip: item, lat: -1, fails: 0, info: {}, ts: 0 } : item);
-  }
-
   if (url.pathname === '/api/test-single') {
     const ip = url.searchParams.get('ip');
     if(!ip) return new Response(JSON.stringify({ status: 'fail' }), { headers });
-    
-    // 查找 KV 中是否已有该节点信息
-    const existingNode = currentList.find(n => n.ip === ip);
-    const cachedInfo = existingNode ? existingNode.info : null;
-
-    const result = await Admin_DualTest(ip, cachedInfo);
+    const result = await Admin_DualTest(ip);
     return new Response(JSON.stringify(result), { headers });
   }
   
   if (!isKvBound) return new Response(JSON.stringify({ error: 'KV_MISSING' }), { status: 500 });
   
+  let currentList = (await env.KV.get('FALLBACK_IPS', { type: 'json' })) || [];
+  currentList = currentList.map(item => typeof item === 'string' ? { ip: item, lat: -1, fails: 0, info: {}, ts: 0 } : item);
+
   if (request.method === 'POST') {
     if (url.pathname === '/api/batch-add') {
       const body = await request.json();
@@ -266,21 +253,16 @@ async function Admin_Api(request, env, isKvBound) {
   return new Response('404', { status: 404 });
 }
 
-async function Admin_DualTest(ipStr, cachedInfo = null) {
-  const r1 = await Admin_SingleTest(ipStr, cachedInfo); 
+async function Admin_DualTest(ipStr) {
+  const r1 = await Admin_SingleTest(ipStr, true); 
   if (!r1.success) return r1; 
-  
-  // 第二次测试不需要重复查 Geo，直接传第一次查到的
-  const infoForR2 = (r1.country) ? { country: r1.country, isp: r1.isp, type: r1.type } : cachedInfo;
   await new Promise(r => setTimeout(r, 100));
-  const r2 = await Admin_SingleTest(ipStr, infoForR2); 
-  
+  const r2 = await Admin_SingleTest(ipStr, false); 
   const avg = Math.round((r1.latency + (r2.success ? r2.latency : r1.latency)) / 2);
   return { status: 'ok', success: true, latency: avg, is_cf: r1.is_cf, country: r1.country, isp: r1.isp, type: r1.type };
 }
 
-// === 核心修改：支持传入 cachedInfo 以跳过 fetch ===
-async function Admin_SingleTest(ipStr, cachedInfo = null) {
+async function Admin_SingleTest(ipStr, checkGeo = true) {
   const { host, port } = Utils_ParseAddr(ipStr);
   let socket; const start = Date.now();
   try {
@@ -297,23 +279,17 @@ async function Admin_SingleTest(ipStr, cachedInfo = null) {
     const isCf = /Server:\s*cloudflare/i.test(text);
 
     let geo = { country: '', isp: '', type: 'unknown' };
-    
-    // 如果有缓存且信息完整，直接使用缓存
-    if (cachedInfo && cachedInfo.country && cachedInfo.isp) {
-        geo = { ...cachedInfo };
-    } else {
-        // 只有没有缓存时才去请求
-        try {
-            const geoRes = await fetch(`http://ip-api.com/json/${host}?fields=status,countryCode,isp,hosting`, { headers: { 'User-Agent': 'CF-Worker-Test' } });
-            const geoData = await geoRes.json();
-            if(geoData.status === 'success') {
-            geo.country = geoData.countryCode;
-            geo.isp = geoData.isp;
-            geo.type = geoData.hosting ? 'center' : 'home';
-            }
-        } catch(e) {}
+    if(checkGeo) {
+      try {
+        const geoRes = await fetch(`http://ip-api.com/json/${host}?fields=status,countryCode,isp,hosting`, { headers: { 'User-Agent': 'CF-Worker-Test' } });
+        const geoData = await geoRes.json();
+        if(geoData.status === 'success') {
+          geo.country = geoData.countryCode;
+          geo.isp = geoData.isp;
+          geo.type = geoData.hosting ? 'center' : 'home';
+        }
+      } catch(e) {}
     }
-
     return { success: true, latency: tcpTime, is_cf: isCf, ...geo };
   } catch (e) {
     if(socket) try{socket.close()}catch{}
@@ -322,7 +298,7 @@ async function Admin_SingleTest(ipStr, cachedInfo = null) {
 }
 
 // ######################################################################
-// 区域 D: 面板 (2025 Optimized)
+// 区域 D: 面板 (2025 UX Enhanced - 强互交版)
 // ######################################################################
 async function Admin_Panel(request, env, isKvBound) {
   const html = `
@@ -330,7 +306,7 @@ async function Admin_Panel(request, env, isKvBound) {
 <html lang="zh-CN">
 <head>
 <meta charset="UTF-8"><meta name="viewport" content="width=device-width, initial-scale=1">
-<title>节点管理 Ultimate Pro Max</title>
+<title>节点管理 Pro Max (UX Fix)</title>
 <style>
 :root{
   --p:#3b82f6; --bg:#f8fafc; --card:#ffffff; --txt:#0f172a; --sec:#64748b;
@@ -341,58 +317,95 @@ async function Admin_Panel(request, env, isKvBound) {
   :root{--p:#60a5fa; --bg:#0f172a; --card:#1e293b; --txt:#f1f5f9; --sec:#94a3b8; --brd:#334155; --sd:none;}
 }
 *{box-sizing:border-box;outline:none;-webkit-tap-highlight-color:transparent;}
-body{font-family:-apple-system, "Microsoft YaHei", sans-serif;background:var(--bg);color:var(--txt);padding:20px;max-width:1100px;margin:0 auto;padding-bottom:100px;}
+body{font-family:-apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;background:var(--bg);color:var(--txt);padding:20px;max-width:1100px;margin:0 auto;padding-bottom:100px;}
+
+/* 通用组件 */
 .card{background:var(--card);border-radius:16px;padding:20px;margin-bottom:20px;box-shadow:var(--sd);border:1px solid var(--brd);}
 h1{margin:0 0 16px;font-size:1.4rem;display:flex;gap:12px;align-items:center;font-weight:800;letter-spacing:-0.5px;}
 .badge{font-size:0.75rem;padding:4px 10px;border-radius:20px;background:var(--brd);color:var(--sec);font-weight:600;}
 .badge.kv{background:#dcfce7;color:#15803d;} .badge.err{background:#fee2e2;color:#991b1b;}
+
+/* 按钮组 */
 .btn{padding:8px 16px;border:none;border-radius:8px;cursor:pointer;color:#fff;font-weight:600;font-size:0.9rem;display:inline-flex;align-items:center;gap:6px;transition:0.2s;user-select:none;}
-.btn:hover{filter:brightness(1.08);transform:translateY(-1px);}
-.btn:active{transform:translateY(1px);}
-.btn:disabled{opacity:0.7;cursor:wait;transform:none;}
+.btn:hover:not(:disabled){filter:brightness(1.08);transform:translateY(-1px);}
+.btn:active:not(:disabled){transform:translateY(1px);}
+.btn:disabled{opacity:0.6;cursor:not-allowed;filter:grayscale(0.5);}
 .p{background:var(--p);} .r{background:var(--red);} .g{background:var(--green);} .w{background:var(--warn);} .s{background:var(--sec);}
 .o{background:transparent;border:1px solid var(--brd);color:var(--txt);} .o:hover{background:var(--bg);}
+
+/* 输入框 */
 textarea{width:100%;height:100px;padding:12px;border:1px solid var(--brd);border-radius:10px;background:var(--bg);color:var(--txt);margin-bottom:12px;font-family:monospace;resize:vertical;}
 .sch{width:100%;padding:10px 14px;border:1px solid var(--brd);border-radius:10px;background:var(--bg);color:var(--txt);font-size:0.95rem;}
+
+/* 统计栏 */
 .stats-bar{display:flex;gap:15px;flex-wrap:wrap;padding:12px;background:var(--bg);border-radius:10px;border:1px solid var(--brd);margin-bottom:16px;}
 .stat-item{display:flex;flex-direction:column;}
 .stat-lbl{font-size:0.75rem;color:var(--sec);}
 .stat-val{font-size:1.1rem;font-weight:800;color:var(--txt);}
+
+/* 筛选 Tabs */
 .tabs{display:flex;gap:6px;margin-bottom:16px;overflow-x:auto;padding-bottom:2px;}
-.tab{padding:6px 14px;border-radius:20px;border:1px solid var(--brd);background:var(--card);color:var(--sec);cursor:pointer;font-size:0.85rem;font-weight:600;white-space:nowrap;user-select:none;}
+.tab{padding:6px 14px;border-radius:20px;border:1px solid var(--brd);background:var(--card);color:var(--sec);cursor:pointer;font-size:0.85rem;font-weight:600;white-space:nowrap;user-select:none;transition:0.2s;}
+.tab:hover{border-color:var(--p);color:var(--p);}
 .tab.active{background:var(--p);color:#fff;border-color:var(--p);}
+
+/* 国旗图片样式 */
 .flag-img{width:20px;height:15px;object-fit:cover;border-radius:2px;display:inline-block;vertical-align:text-bottom;margin-right:4px;box-shadow:0 1px 2px rgba(0,0,0,0.1);}
+
+/* 列表网格 */
 .grid{display:grid;grid-template-columns:repeat(auto-fill,minmax(260px,1fr));gap:14px;}
 .item{background:var(--card);border:1px solid var(--brd);border-radius:12px;padding:14px;position:relative;transition:all 0.2s;display:flex;flex-direction:column;gap:8px;}
 .item:hover{border-color:var(--p);transform:translateY(-2px);box-shadow:var(--sd);}
 .item.best{background:linear-gradient(145deg, var(--card), #f0fdf4);} 
 @media(prefers-color-scheme:dark){.item.best{background:linear-gradient(145deg, var(--card), #064e3b);}}
-.item.testing-now{border-color:var(--warn); box-shadow:0 0 0 2px rgba(245, 158, 11, 0.3);}
+
+/* 正在测速的呼吸灯效果 */
+@keyframes pulse-yellow { 0%{box-shadow: 0 0 0 0 rgba(245, 158, 11, 0.7);} 70%{box-shadow: 0 0 0 6px rgba(245, 158, 11, 0);} 100%{box-shadow: 0 0 0 0 rgba(245, 158, 11, 0);} }
+.item.testing-now{border-color:var(--warn); animation: pulse-yellow 1.5s infinite;}
+
 .row-1{display:flex;justify-content:space-between;align-items:center;}
-.ip{font-family:monospace;font-weight:700;font-size:1.05rem;color:var(--txt);cursor:text;} 
+.ip{font-family:monospace;font-weight:700;font-size:1.05rem;color:var(--txt);cursor:pointer;border-bottom:1px dashed var(--brd);} 
+.ip:hover{color:var(--p);border-bottom-color:var(--p);}
 .act-btns{display:flex;gap:4px;}
-.ibtn{width:28px;height:28px;border-radius:6px;border:none;background:transparent;color:var(--sec);cursor:pointer;display:flex;align-items:center;justify-content:center;font-size:1.1rem;}
+.ibtn{width:28px;height:28px;border-radius:6px;border:none;background:transparent;color:var(--sec);cursor:pointer;display:flex;align-items:center;justify-content:center;font-size:1.1rem;transition:0.2s;}
 .ibtn:hover{background:var(--bg);color:var(--p);} .ibtn.del:hover{background:#fee2e2;color:var(--red);}
+.ibtn:disabled{opacity:0.5;cursor:wait;}
+
 .row-2{display:flex;align-items:center;gap:6px;flex-wrap:wrap;min-height:24px;}
-.tag{padding:3px 8px;border-radius:6px;font-size:0.8rem;font-weight:600;display:flex;align-items:center;gap:4px;}
+.tag{padding:3px 8px;border-radius:6px;font-size:0.8rem;font-weight:600;display:flex;align-items:center;gap:4px;transition:0.2s;}
 .t-lat{color:#fff;} .t-lat.ok{background:var(--green);} .t-lat.mid{background:var(--warn);} .t-lat.bad{background:var(--red);}
 .t-cnt{background:var(--bg);border:1px solid var(--brd);color:var(--txt);}
 .t-type{background:#eff6ff;color:#1d4ed8;border:1px solid #dbeafe;}
 @media(prefers-color-scheme:dark){.t-type{background:#1e3a8a;color:#bfdbfe;border:1px solid #172554;}}
+
 .row-3{font-size:0.8rem;color:var(--sec);overflow:hidden;text-overflow:ellipsis;white-space:nowrap;display:flex;align-items:center;gap:5px;}
+
+/* 分页 */
 .pager{display:flex;justify-content:center;align-items:center;gap:12px;margin-top:24px;}
 .pg-btn{padding:6px 12px;border-radius:6px;border:1px solid var(--brd);background:var(--card);cursor:pointer;color:var(--txt);user-select:none;}
 .pg-btn:disabled{opacity:0.4;cursor:default;}
 .pg-info{font-size:0.9rem;color:var(--sec);}
-.bar-box{width:100%;background:var(--brd);height:12px;border-radius:6px;margin-top:10px;overflow:hidden;display:none;position:relative;}
-.bar-fill{height:100%; width:0; transition:width 0.2s linear;background:linear-gradient(45deg, var(--p) 25%, #60a5fa 25%, #60a5fa 50%, var(--p) 50%, var(--p) 75%, #60a5fa 75%, #60a5fa);background-size:20px 20px;animation:stripe 1s linear infinite;}
+
+/* 增强版进度条动画 */
+.bar-box{width:100%;background:var(--brd);height:10px;border-radius:5px;margin-top:12px;overflow:hidden;display:none;position:relative;}
+.bar-fill{
+  height:100%; width:0; transition:width 0.2s ease-out;
+  background:linear-gradient(45deg, var(--p) 25%, #60a5fa 25%, #60a5fa 50%, var(--p) 50%, var(--p) 75%, #60a5fa 75%, #60a5fa);
+  background-size:20px 20px;
+  animation:stripe 1s linear infinite;
+  box-shadow: 0 0 10px var(--p);
+}
 @keyframes stripe{from{background-position:0 0}to{background-position:20px 0}}
-.spin{animation:s 0.8s linear infinite;width:14px;height:14px;border:2px solid #fff;border-top:transparent;border-radius:50%;display:inline-block;}
+
+/* 辅助 */
+.spin{animation:s 0.8s linear infinite;width:14px;height:14px;border:2px solid currentColor;border-top-color:transparent;border-radius:50%;display:inline-block;}
 @keyframes s{to{transform:rotate(360deg)}}
+
+/* 弹窗 */
 .modal{position:fixed;top:0;left:0;width:100%;height:100%;background:rgba(0,0,0,0.5);z-index:99;display:none;justify-content:center;align-items:center;backdrop-filter:blur(3px);}
 .modal.show{display:flex;}
 .m-box{background:var(--card);width:90%;max-width:450px;border-radius:16px;padding:24px;box-shadow:0 10px 25px rgba(0,0,0,0.1);}
-.toast{position:fixed;top:30px;left:50%;transform:translateX(-50%);background:rgba(0,0,0,0.85);color:#fff;padding:8px 16px;border-radius:20px;font-size:0.9rem;z-index:100;animation:up 0.3s;}
+.toast{position:fixed;top:30px;left:50%;transform:translateX(-50%);background:rgba(0,0,0,0.85);color:#fff;padding:8px 16px;border-radius:20px;font-size:0.9rem;z-index:100;animation:up 0.3s;box-shadow:0 4px 12px rgba(0,0,0,0.15);}
 @keyframes up{from{opacity:0;transform:translate(-50%,-10px)}to{opacity:1;transform:translate(-50%,0)}}
 </style>
 </head>
@@ -410,6 +423,7 @@ textarea{width:100%;height:100px;padding:12px;border:1px solid var(--brd);border
 </div>
 
 <div class="card">
+  <!-- 统计面板 -->
   <div class="stats-bar">
     <div class="stat-item"><span class="stat-lbl">总节点</span><span class="stat-val" id="stTotal">-</span></div>
     <div class="stat-item"><span class="stat-lbl">有效</span><span class="stat-val" style="color:var(--green)" id="stOk">-</span></div>
@@ -421,6 +435,7 @@ textarea{width:100%;height:100px;padding:12px;border:1px solid var(--brd);border
     <input class="sch" id="sch" placeholder="🔍 搜索 IP / 国家 / ISP" oninput="onSearch()">
   </div>
 
+  <!-- 分类筛选 -->
   <div class="tabs">
     <div class="tab active" onclick="setFilter('all', this)">全部</div>
     <div class="tab" onclick="setFilter('home', this)">🏠 家宽</div>
@@ -428,8 +443,8 @@ textarea{width:100%;height:100px;padding:12px;border:1px solid var(--brd);border
     <div class="tab" onclick="setFilter('fail', this)">❌ 失败</div>
   </div>
 
-  <div style="display:flex;gap:10px;justify-content:space-between;margin-bottom:15px">
-    <div>
+  <div style="display:flex;gap:10px;justify-content:space-between;margin-bottom:15px;align-items:center;">
+    <div style="display:flex;gap:8px;">
         <button class="btn g" id="tBtn" onclick="runTest()"><span>⚡ 全量测速</span></button>
         <button class="btn r" id="cBtn" onclick="cleanBad()"><div class="spin" style="display:none"></div> <span>🧹 删无效</span></button>
     </div>
@@ -439,6 +454,7 @@ textarea{width:100%;height:100px;padding:12px;border:1px solid var(--brd);border
   <div class="bar-box" id="pBar"><div class="bar-fill" id="pFill"></div></div>
   <div class="grid" id="grid"></div>
   
+  <!-- 分页控件 -->
   <div class="pager" id="pager" style="display:none">
     <button class="pg-btn" onclick="chPage(-1)" id="pgPrev">◀ 上一页</button>
     <span class="pg-info" id="pgTxt">1 / 1</span>
@@ -450,7 +466,31 @@ textarea{width:100%;height:100px;padding:12px;border:1px solid var(--brd);border
 
 <script>
 const T='${TOKEN}', API='/api', IS_KV=${isKvBound};
-const FULL_CN_MAP = {'CN':'中国','HK':'香港','MO':'澳门','TW':'台湾','JP':'日本','KR':'韩国','SG':'新加坡','US':'美国','GB':'英国','FR':'法国','DE':'德国','NL':'荷兰','RU':'俄罗斯','AU':'澳大利亚','CA':'加拿大','MY':'马来西亚','TH':'泰国','VN':'越南','ID':'印尼','PH':'菲律宾','IN':'印度'};
+
+// 全量国家代码中文映射
+const FULL_CN_MAP = {
+    'CN':'中国','HK':'香港','MO':'澳门','TW':'台湾','JP':'日本','KR':'韩国','SG':'新加坡','US':'美国',
+    'GB':'英国','FR':'法国','DE':'德国','NL':'荷兰','RU':'俄罗斯','AU':'澳大利亚','CA':'加拿大',
+    'MY':'马来西亚','TH':'泰国','VN':'越南','ID':'印尼','PH':'菲律宾','IN':'印度',
+    'BR':'巴西','AR':'阿根廷','ZA':'南非','EG':'埃及','TR':'土耳其','SA':'沙特','AE':'阿联酋',
+    'IT':'意大利','ES':'西班牙','PT':'葡萄牙','SE':'瑞典','NO':'挪威','DK':'丹麦','FI':'芬兰',
+    'CH':'瑞士','AT':'奥地利','BE':'比利时','IE':'爱尔兰','PL':'波兰','CZ':'捷克','HU':'匈牙利',
+    'UA':'乌克兰','IL':'以色列','IR':'伊朗','PK':'巴基斯坦','BD':'孟加拉','NP':'尼泊尔',
+    'KZ':'哈萨克','UZ':'乌兹别克','KG':'吉尔吉斯','TJ':'塔吉克','MN':'蒙古',
+    'MM':'缅甸','KH':'柬埔寨','LA':'老挝','BN':'文莱','LK':'斯里兰卡','MV':'马尔代夫',
+    'KP':'朝鲜','KW':'科威特','QA':'卡塔尔','OM':'阿曼','BH':'巴林','LB':'黎巴嫩','JO':'约旦',
+    'SY':'叙利亚','IQ':'伊拉克','YE':'也门','CY':'塞浦路斯','GR':'希腊','RO':'罗马尼亚',
+    'BG':'保加利亚','RS':'塞尔维亚','HR':'克罗地亚','SI':'斯洛文尼亚','SK':'斯洛伐克',
+    'EE':'爱沙尼亚','LV':'拉脱维亚','LT':'立陶宛','BY':'白俄罗斯','MD':'摩尔多瓦',
+    'AZ':'阿塞拜疆','GE':'格鲁吉亚','AM':'亚美尼亚','AF':'阿富汗','DZ':'阿尔及利亚','MA':'摩洛哥',
+    'TN':'突尼斯','LY':'利比亚','SD':'苏丹','ET':'埃塞俄比亚','KE':'肯尼亚','TZ':'坦桑尼亚',
+    'UG':'乌干达','NG':'尼日利亚','GH':'加纳','CI':'科特迪瓦','SN':'塞内加尔','CM':'喀麦隆',
+    'AO':'安哥拉','ZM':'赞比亚','ZW':'津巴布韦','MZ':'莫桑比克','MG':'马达加斯加','MU':'毛里求斯',
+    'MX':'墨西哥','CL':'智利','CO':'哥伦比亚','PE':'秘鲁','VE':'委内瑞拉','EC':'厄瓜多尔',
+    'BO':'玻利维亚','PY':'巴拉圭','UY':'乌拉圭','CU':'古巴','PA':'巴拿马','CR':'哥斯达黎加',
+    'NZ':'新西兰','FJ':'斐济','PG':'巴布亚新几内亚','IS':'冰岛','LU':'卢森堡','MC':'摩纳哥',
+    'MT':'马耳他','LI':'列支敦士登','AD':'安道尔','SM':'圣马力诺','VA':'梵蒂冈'
+};
 
 let allNodes=[];
 let viewNodes=[];
@@ -460,7 +500,7 @@ const pageSize=24;
 
 async function init(){
   const g=document.getElementById('grid');
-  if(!g.innerHTML) g.innerHTML='<div style="padding:20px;text-align:center;color:var(--sec)">加载数据中...</div>';
+  if(!g.innerHTML) g.innerHTML='<div style="padding:40px;text-align:center;color:var(--sec)"><div class="spin" style="width:24px;height:24px;margin-bottom:10px"></div><br>加载数据中...</div>';
   try{
     const res=await fetch(\`\${API}/list?token=\${T}&t=\${Date.now()}\`);
     const d=await res.json();
@@ -470,35 +510,22 @@ async function init(){
     else{b.className='badge';b.innerText='KV 为空';}
     allNodes=d.nodes||[];
     applyFilter();
-  }catch(e){g.innerHTML='<div style="color:var(--red)">加载失败</div>';}
+  }catch(e){g.innerHTML='<div style="color:var(--red);text-align:center">加载失败</div>';}
 }
 
+// 获取国旗图片的 HTML
 function getFlag(code) {
   if(!code) return '';
-  return \`<img src="https://flagcdn.com/24x18/\${code.toLowerCase()}.png" class="flag-img" loading="lazy" alt="\${code}">\`;
+  const c = code.toLowerCase();
+  return \`<img src="https://flagcdn.com/24x18/\${c}.png" class="flag-img" loading="lazy" alt="\${code}">\`;
 }
 
 function getCnName(code){
   if(!code) return '未知地区';
   const c = code.toUpperCase();
   const name = FULL_CN_MAP[c] || c;
-  return \`\${getFlag(c)} \${name}\`;
-}
-
-function renderTags(n) {
-    const isHome = n.info?.type==='home';
-    const cnLabel = getCnName(n.info?.country);
-    let tags='';
-    if(n.lat>0){
-       const lc = n.lat>300?'bad':(n.lat>150?'mid':'ok');
-       tags += \`<span class="tag t-lat \${lc}">\${n.lat}ms</span>\`;
-       tags += \`<span class="tag t-cnt">\${cnLabel}</span>\`;
-       if(isHome) tags += \`<span class="tag t-type">🏠 家宽</span>\`;
-       else if(n.info?.type==='center') tags += \`<span class="tag" style="background:#f1f5f9;color:#64748b;border:1px solid #e2e8f0">🏢 机房</span>\`;
-    } else {
-       tags = \`<span class="tag t-lat bad">\${n.fails>0 ? '失败 '+n.fails+'次' : '待测速'}</span>\`;
-    }
-    return tags;
+  const flag = getFlag(c);
+  return \`\${flag} \${name}\`;
 }
 
 function updateStats(){
@@ -537,6 +564,7 @@ function applyFilter(){
     return true;
   });
 
+  // 排序：有效的靠前 -> 家宽靠前 -> 延迟低靠前
   temp.sort((a,b)=>{
     const av=a.lat>0, bv=b.lat>0;
     if(av && !bv) return -1; if(!av && bv) return 1;
@@ -551,6 +579,23 @@ function applyFilter(){
   viewNodes=temp;
   updateStats();
   renderPage();
+}
+
+// 辅助：生成标签HTML，用于即时更新
+function renderNodeTags(n) {
+    const isHome = n.info?.type==='home';
+    const cnLabel = getCnName(n.info?.country);
+    let tags='';
+    if(n.lat>0){
+       const lc = n.lat>300?'bad':(n.lat>150?'mid':'ok');
+       tags += \`<span class="tag t-lat \${lc}">\${n.lat}ms</span>\`;
+       tags += \`<span class="tag t-cnt">\${cnLabel}</span>\`;
+       if(isHome) tags += \`<span class="tag t-type">🏠 家宽</span>\`;
+       else if(n.info?.type==='center') tags += \`<span class="tag" style="background:#f1f5f9;color:#64748b;border:1px solid #e2e8f0">🏢 机房</span>\`;
+    } else {
+       tags = \`<span class="tag t-lat bad">\${n.fails>0 ? '失败 '+n.fails+'次' : '待测速'}</span>\`;
+    }
+    return tags;
 }
 
 function renderPage(){
@@ -571,21 +616,24 @@ function renderPage(){
   if(!list.length) return g.innerHTML='<div style="grid-column:1/-1;text-align:center;padding:20px;color:var(--sec)">暂无符合条件的节点</div>';
   
   list.forEach(n=>{
-    const id='n-'+n.ip.replace(/[^a-zA-Z0-9]/g,'');
+    const idStr = n.ip.replace(/[^a-zA-Z0-9]/g,'');
+    const id='n-'+idStr;
     const isHome = n.info?.type==='home';
+    const tags = renderNodeTags(n);
+
     const div=document.createElement('div');
     div.className=\`item \${isHome?'best':''}\`;
     div.id=id;
     div.innerHTML=\`
       <div class="row-1">
-        <span class="ip" title="点击复制">\${n.ip}</span>
+        <span class="ip" title="点击复制" onclick="copyIp('\${n.ip}')">\${n.ip}</span>
         <div class="act-btns">
-          <button class="ibtn" onclick="testOne('\${n.ip}')" title="单独测速">⚡</button>
+          <button class="ibtn" id="btn-t-\${idStr}" onclick="testOne('\${n.ip}')" title="单独测速">⚡</button>
           <button class="ibtn del" onclick="del('\${n.ip}')" title="删除">×</button>
         </div>
       </div>
-      <div class="row-2" id="tags-\${id}">\${renderTags(n)}</div>
-      <div class="row-3" id="isp-\${id}" title="\${n.info?.isp||''}">🏢 \${n.info?.isp||'未知 ISP'}</div>
+      <div class="row-2" id="tags-\${idStr}">\${tags}</div>
+      <div class="row-3" id="isp-\${idStr}" title="\${n.info?.isp||''}">🏢 \${n.info?.isp||'未知 ISP'}</div>
     \`;
     g.appendChild(div);
   });
@@ -593,18 +641,25 @@ function renderPage(){
 
 function chPage(d){ curPage+=d; renderPage(); }
 
-// === 核心修改：单测速不刷新页面，只更新 DOM ===
+// 复制功能
+function copyIp(txt){
+    navigator.clipboard.writeText(txt).then(()=>toast('已复制: '+txt));
+}
+
+// 单测逻辑 - 即时反馈版
 async function testOne(ip){
   const idStr = ip.replace(/[^a-zA-Z0-9]/g,'');
-  const tagEl=document.getElementById('tags-'+idStr);
-  const ispEl=document.getElementById('isp-'+idStr);
+  const tagEl = document.getElementById('tags-'+idStr);
+  const btnEl = document.getElementById('btn-t-'+idStr);
+  const card = document.getElementById('n-'+idStr);
   
-  if(tagEl) tagEl.innerHTML='<span class="tag" style="color:var(--p)">⏳ 测试中...</span>';
+  // Visual Start
+  if(tagEl) tagEl.innerHTML='<span class="tag" style="color:var(--p)"><div class="spin" style="width:12px;height:12px;"></div> 测试中...</span>';
+  if(btnEl) { btnEl.disabled=true; btnEl.innerHTML='<div class="spin" style="width:12px;height:12px;"></div>'; }
+  if(card) card.classList.add('testing-now');
+  
   try{
-    // 调用 API 测试
     const r = await fetch(\`\${API}/test-single?token=\${T}&ip=\${ip}&t=\${Date.now()}\`).then(res=>res.json());
-    
-    // 寻找内存中的节点并更新数据
     const idx = allNodes.findIndex(n=>n.ip===ip);
     if(idx!==-1){
       if(r.success){
@@ -612,23 +667,22 @@ async function testOne(ip){
       }else{
         allNodes[idx].lat=-1; allNodes[idx].fails=(allNodes[idx].fails||0)+1;
       }
+      // 即时更新 DOM，不重新渲染整个列表，体验更好
+      if(tagEl) tagEl.innerHTML = renderNodeTags(allNodes[idx]);
+      if(document.getElementById('isp-'+idStr)) document.getElementById('isp-'+idStr).innerText = '🏢 '+(allNodes[idx].info?.isp||'未知 ISP');
       
-      // 直接更新 DOM，而不是调用 renderPage()
-      if(tagEl) tagEl.innerHTML = renderTags(allNodes[idx]);
-      if(ispEl && r.success) ispEl.innerText = '🏢 ' + (r.isp || '未知 ISP');
-      
-      // 更新统计数据
-      updateStats();
-      
-      // 静默同步 KV，不干扰 UI
+      // 异步同步数据
       sync();
     }
   }catch(e){ 
-      if(tagEl) tagEl.innerHTML='<span class="tag t-lat bad">Error</span>'; 
+    if(tagEl) tagEl.innerHTML='<span class="tag t-lat bad">Error</span>'; 
+  } finally {
+      if(btnEl) { btnEl.disabled=false; btnEl.innerHTML='⚡'; }
+      if(card) card.classList.remove('testing-now');
   }
 }
 
-// 批量测速
+// 批量测速 - 强交互动画版
 async function runTest(){
   if(!allNodes.length) return toast('无节点');
   
@@ -636,54 +690,70 @@ async function runTest(){
   const bar = document.getElementById('pBar');
   const fill = document.getElementById('pFill');
   
+  // UI 进入测速状态
   btn.disabled = true;
   bar.style.display = 'block';
   fill.style.width = '0%';
   
-  const q = [...allNodes];
+  const q = [...allNodes]; // 复制队列
   const total=q.length;
   let done=0;
   
-  const w = async()=>{
+  // 并发数控制
+  const worker = async()=>{
     while(q.length){
       const n=q.shift();
       const idStr = n.ip.replace(/[^a-zA-Z0-9]/g,'');
-      const card = document.getElementById('n-'+idStr);
       const tagEl = document.getElementById('tags-'+idStr);
-      const ispEl = document.getElementById('isp-'+idStr);
+      const card = document.getElementById('n-'+idStr);
       
+      // 1. 立即改变卡片状态 (视觉反馈)
       if(card) card.classList.add('testing-now');
-      if(tagEl) tagEl.innerHTML='<span class="tag" style="color:var(--p)">⏳</span>';
+      if(tagEl) tagEl.innerHTML='<span class="tag" style="color:var(--p)"><div class="spin" style="width:12px;height:12px;margin-right:4px"></div> 测速中</span>';
 
+      // 2. 发起请求
       try{
         const r=await fetch(\`\${API}/test-single?token=\${T}&ip=\${n.ip}\`).then(j=>j.json());
-        if(r.success){
-          n.lat=r.latency; n.fails=0; n.info={country:r.country, isp:r.isp, type:r.type};
-          if(ispEl) ispEl.innerText = '🏢 ' + (r.isp || '未知 ISP');
-        }else{
-          n.lat=-1; n.fails=(n.fails||0)+1;
+        
+        // 3. 更新内存数据
+        const realIdx = allNodes.findIndex(x=>x.ip===n.ip);
+        if(realIdx!==-1){
+            if(r.success){
+              allNodes[realIdx].lat=r.latency; 
+              allNodes[realIdx].fails=0; 
+              allNodes[realIdx].info={country:r.country, isp:r.isp, type:r.type};
+            }else{
+              allNodes[realIdx].lat=-1; 
+              allNodes[realIdx].fails=(allNodes[realIdx].fails||0)+1;
+            }
+            // 4. ***关键***：立即更新该卡片的DOM，不等待整体刷新
+            if(tagEl) tagEl.innerHTML = renderNodeTags(allNodes[realIdx]);
+            if(document.getElementById('isp-'+idStr)) document.getElementById('isp-'+idStr).innerText = '🏢 '+(allNodes[realIdx].info?.isp||'未知 ISP');
         }
       }catch(e){}
       
-      done++;
-      if(tagEl) tagEl.innerHTML = renderTags(n); // 实时更新单个结果
-      btn.innerHTML = \`<div class="spin"></div> <span>正在测速 \${done} / \${total}</span>\`;
-      fill.style.width = (done/total)*100+'%';
-      
+      // 5. 移除动画，更新总进度条
       if(card) card.classList.remove('testing-now');
+      done++;
+      btn.innerHTML = \`<div class="spin" style="width:12px;height:12px;"></div> <span>\${done} / \${total}</span>\`;
+      fill.style.width = ((done/total)*100).toFixed(1)+'%';
     }
   };
 
-  await Promise.all([w(),w(),w()]); // 3并发
+  // 3个并发线程
+  await Promise.all([worker(),worker(),worker()]);
   
+  // 6. 收尾
   await sync();
-  toast('测速完成');
+  toast('全量测速完成');
   
+  // 恢复状态，重新排序列表（因为延迟变了，顺序可能要变）
   btn.disabled = false;
   btn.innerHTML = '<span>⚡ 全量测速</span>';
-  setTimeout(()=>{ bar.style.display='none'; }, 1000);
-  updateStats(); // 批量结束后才更新统计和排序
-  // 注意：批量测速后，我保留了原排序，想重新排序需要用户手动点击 tab 或刷新
+  setTimeout(()=>{ 
+      bar.style.display='none'; 
+      applyFilter(); // 最后再做一次大重排
+  }, 1200);
 }
 
 async function addNodes(){
@@ -723,12 +793,13 @@ function cleanBad(){
 async function del(ip){
   if(!confirm('确定删除?')) return;
   allNodes=allNodes.filter(n=>n.ip!==ip);
-  applyFilter();
+  applyFilter(); // 立即在UI移除
   await fetch(\`\${API}/del?token=\${T}\`,{method:'POST',body:JSON.stringify({ip})});
 }
 
 async function sync(){ await fetch(\`\${API}/update-all?token=\${T}\`,{method:'POST',body:JSON.stringify({nodes:allNodes})}); }
 
+// 工具UI
 function toast(m){const d=document.createElement('div');d.className='toast';d.innerText=m;document.getElementById('tBox').appendChild(d);setTimeout(()=>d.remove(),2000);}
 function openExp(){
   const txt=viewNodes.map(n=>n.ip).join('\\n');
