@@ -4,9 +4,7 @@ import { connect } from 'cloudflare:sockets';
 // 1. 配置区域
 // ==========================================
 const FIXED_FALLBACK_IPS = [
-  'tw.881288.xyz:443', '47.242.191.41:2056', '220.128.110.108:43',
-  '115.94.122.118:50001', 'as.ezawa.dpdns.org:443', '360tw1.ihom.eu.org:443',
-  '360tw2.ihom.eu.org:443', 'all.ai9527.top:443', 'yxip.now.cc:443'
+
 ];
 
 // 访问面板和API的密钥
@@ -113,26 +111,28 @@ async function Proxy_HandleSession(webSocket, env) {
 async function Proxy_RaceConnect(host, port, env) {
   const options = { secureTransport: 'off', allowHalfOpen: false, noDelay: true };
   
-  // 1. 优先尝试直连
+  // 1. 直连
   try {
     const socket = connect({ hostname: host, port: port }, options);
-    await socket.opened;
+    await socket.opened; 
     return socket;
   } catch (e) {
-    // 直连失败，进入代理流程
+    // 直连失败
   }
 
-  // 2. 代理流程：并发尝试 KV优选节点 和 静态兜底IP
-  const tasks = [];
+  // 2. KV 智能选路 (轮询直到成功)
+  if (env && env.KV) {
+    const kvSocket = await Proxy_TryKvConnect(host, port, options, env);
+    if (kvSocket) return kvSocket; 
+  }
   
-  // 2.1 随机静态兜底 IP
-  const fixedIp = FIXED_FALLBACK_IPS[Math.floor(Math.random() * FIXED_FALLBACK_IPS.length)];
-  tasks.push(Utils_WrapPromise(Proxy_ConnectTo(host, port, fixedIp, options)));
-  
-  // 2.2 KV 智能选路
-  if (env && env.KV) tasks.push(Proxy_TryKvConnect(host, port, options, env));
-  
-  try { return await Promise.any(tasks); } catch (err) { return null; }
+  // 3. 静态兜底 IP
+  try {
+    const fixedIp = FIXED_FALLBACK_IPS[Math.floor(Math.random() * FIXED_FALLBACK_IPS.length)];
+    return await Proxy_ConnectTo(host, port, fixedIp, options);
+  } catch (err) {
+    return null;
+  }
 }
 
 async function Proxy_TryKvConnect(host, port, options, env) {
@@ -330,7 +330,6 @@ async function Admin_DualTest(ipStr) {
   };
 }
 
-// === 单次精准测速核心 ===
 async function Admin_SingleTest(ipStr, checkGeo = true) {
   const { host, port } = Utils_ParseAddr(ipStr);
   let socket; 
