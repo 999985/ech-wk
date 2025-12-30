@@ -1,13 +1,15 @@
 import { connect } from 'cloudflare:sockets';
 
 // ==========================================
-// 默认兜底列表 (当 KV 为空或不可用时使用)
+// 1. 配置区域
+// ==========================================
 const FIXED_FALLBACK_IPS = [
   'tw.881288.xyz:443', '47.242.191.41:2056', '220.128.110.108:43',
   '115.94.122.118:50001', 'as.ezawa.dpdns.org:443', '360tw1.ihom.eu.org:443',
   '360tw2.ihom.eu.org:443', 'all.ai9527.top:443', 'yxip.now.cc:443'
 ];
 
+// 访问面板和API的密钥
 const TOKEN = '1'; 
 
 // 连续失败阈值 (超过此次数会被 Cron 任务删除)
@@ -23,18 +25,24 @@ export default {
       const upgradeHeader = request.headers.get('Upgrade');
       const isKvBound = !!(env && env.KV);
 
+      // WebSocket 代理请求处理
       if (upgradeHeader === 'websocket' || upgradeHeader === 'WebSocket') {
         return await Proxy_Handler(request, env, ctx);
       }
+      
+      // 管理面板与 API 请求处理
       if (url.pathname === '/admin' || url.pathname.startsWith('/api/')) {
         return Admin_Handler(request, env, isKvBound);
       }
-      return new Response('Worker is running', { status: 200 });
+
+      // 默认返回 400
+      return new Response('', { status: 400 });
     } catch (err) {
       return new Response(err.toString(), { status: 500 });
     }
   },
 
+  // Cron 定时任务 (自动巡检 KV 中的节点)
   async scheduled(event, env, ctx) {
     if (!env.KV) return;
     ctx.waitUntil(Cron_Job(env));
@@ -46,94 +54,120 @@ export default {
 // ######################################################################
 async function Proxy_Handler(request, env, ctx) {
   const protocolHeader = request.headers.get('Sec-WebSocket-Protocol');
-  if (TOKEN && protocolHeader !== TOKEN) return new Response('Unauthorized', { status: 401 });
+  if (TOKEN && protocolHeader !== TOKEN) return new Response('', { status: 401 });
+  
   const webSocketPair = new WebSocketPair();
   const [client, server] = Object.values(webSocketPair);
   server.accept();
   ctx.waitUntil(Proxy_HandleSession(server, env));
-  return new Response(null, { status: 101, webSocket: client, headers: protocolHeader ? { 'Sec-WebSocket-Protocol': protocolHeader } : {} });
+  
+  return new Response(null, { 
+    status: 101, 
+    webSocket: client, 
+    headers: protocolHeader ? { 'Sec-WebSocket-Protocol': protocolHeader } : {} 
+  });
 }
 
 async function Proxy_HandleSession(webSocket, env) {
-  let remoteSocket = null; let writer = null; let reader = null; let isConnected = false;
-  const close = () => { isConnected = false; try { webSocket.close(); if(remoteSocket) remoteSocket.close(); if(writer) writer.releaseLock(); if(reader) reader.releaseLock(); } catch {} };
+  let remoteSocket = null; 
+  let writer = null; 
+  let reader = null; 
+  let isConnected = false;
+  
+  const close = () => { 
+    isConnected = false; 
+    try { webSocket.close(); if(remoteSocket) remoteSocket.close(); if(writer) writer.releaseLock(); if(reader) reader.releaseLock(); } catch {} 
+  };
+  
   webSocket.addEventListener('message', async (event) => {
     try {
       const data = event.data;
-      if (data instanceof ArrayBuffer) { if (isConnected && writer) writer.write(new Uint8Array(data)).catch(close); return; }
+      if (data instanceof ArrayBuffer) { 
+        if (isConnected && writer) writer.write(new Uint8Array(data)).catch(close); 
+        return; 
+      }
+      
+      // 处理首次连接请求
       if (!isConnected && typeof data === 'string' && (data.includes('CONNECT') || data.includes('conn'))) {
         const parts = Utils_ParseTarget(data);
         if (!parts) { webSocket.send('ERROR: Invalid target'); return close(); }
+        
         remoteSocket = await Proxy_RaceConnect(parts.host, parts.port, env);
         if (!remoteSocket) { webSocket.send('ERROR: Connection failed'); return close(); }
-        isConnected = true; writer = remoteSocket.writable.getWriter(); reader = remoteSocket.readable.getReader();
+        
+        isConnected = true; 
+        writer = remoteSocket.writable.getWriter(); 
+        reader = remoteSocket.readable.getReader();
+        
         webSocket.send('CONNECTED');
         Proxy_Pump(reader, webSocket).catch(close);
       }
     } catch (err) { close(); }
   });
-  webSocket.addEventListener('close', close); webSocket.addEventListener('error', close);
+  
+  webSocket.addEventListener('close', close); 
+  webSocket.addEventListener('error', close);
 }
 
+// 竞速连接核心：直连 -> 优选节点 -> 兜底IP
 async function Proxy_RaceConnect(host, port, env) {
-  const tasks = []; const options = { secureTransport: 'off', allowHalfOpen: false, noDelay: true };
+  const options = { secureTransport: 'off', allowHalfOpen: false, noDelay: true };
   
-  // 1. 直连
-  tasks.push(Utils_WrapPromise(connect({ hostname: host, port: port }, options)));
+  // 1. 优先尝试直连
+  try {
+    const socket = connect({ hostname: host, port: port }, options);
+    await socket.opened;
+    return socket;
+  } catch (e) {
+    // 直连失败，进入代理流程
+  }
+
+  // 2. 代理流程：并发尝试 KV优选节点 和 静态兜底IP
+  const tasks = [];
   
-  // 2. 随机兜底 IP (最后的最后保障)
+  // 2.1 随机静态兜底 IP
   const fixedIp = FIXED_FALLBACK_IPS[Math.floor(Math.random() * FIXED_FALLBACK_IPS.length)];
   tasks.push(Utils_WrapPromise(Proxy_ConnectTo(host, port, fixedIp, options)));
   
-  // 3. KV 智能选路 (含重试机制)
+  // 2.2 KV 智能选路
   if (env && env.KV) tasks.push(Proxy_TryKvConnect(host, port, options, env));
   
   try { return await Promise.any(tasks); } catch (err) { return null; }
 }
 
-// === 核心修改：带重试的智能连接 ===
 async function Proxy_TryKvConnect(host, port, options, env) {
   try { 
     const raw = await env.KV.get('FALLBACK_IPS', { type: 'json' }); 
     if (!raw || !raw.length) return new Promise(()=>{});
 
-    // 过滤出所有有效节点
     const validNodes = raw.filter(n => typeof n !== 'string' && n.lat > 0);
     if (!validNodes.length) return new Promise(()=>{});
 
-    // 选节点的内部函数 (支持排除已失败的IP)
+    // 智能选点策略
     const pickNode = (excludeIp = null) => {
-        // 策略 A: 优先找 家宽且低延迟 的 (且不是刚才失败的那个)
         const premium = validNodes.filter(n => 
             n.info?.type === 'home' && n.lat <= HOME_LATENCY_LIMIT && n.ip !== excludeIp
         );
         if (premium.length > 0) return premium[Math.floor(Math.random() * premium.length)];
 
-        // 策略 B: 如果没优质的，就在所有可用里随机选 (排除已失败的)
         const candidates = validNodes.filter(n => n.ip !== excludeIp);
         if (candidates.length > 0) return candidates[Math.floor(Math.random() * candidates.length)];
-        
         return null;
     };
 
-    // --- 第一次尝试 ---
     const primaryNode = pickNode();
-    if (!primaryNode) return new Promise(()=>{}); // 没节点可用
+    if (!primaryNode) return new Promise(()=>{});
 
     try {
         return await Proxy_ConnectTo(host, port, primaryNode.ip, options);
     } catch (err) {
-        // --- 失败后的预选方案 (Retry) ---
-        // 刚才选的 primaryNode 可能突然挂了，我们选个新的（exclude primaryNode.ip）
+        // 重试机制
         const secondaryNode = pickNode(primaryNode.ip);
         if (secondaryNode) {
-            // 尝试连接备用节点
             return await Proxy_ConnectTo(host, port, secondaryNode.ip, options);
         }
-        // 如果没有备用节点，抛出错误让 RaceConnect 去处理兜底IP
         throw err;
     }
-
   } catch(e) {} 
   return new Promise(()=>{}); 
 }
@@ -145,7 +179,18 @@ async function Proxy_ConnectTo(ogHost, ogPort, fallbackStr, options) {
 }
 
 async function Proxy_Pump(reader, webSocket) {
-  try { while (true) { const { done, value } = await reader.read(); if (done) break; if (webSocket.readyState === WebSocket.OPEN) webSocket.send(value); else break; } } catch (e) {} finally { try { reader.releaseLock(); } catch {} if (webSocket.readyState === WebSocket.OPEN) webSocket.close(); }
+  try { 
+    while (true) { 
+      const { done, value } = await reader.read(); 
+      if (done) break; 
+      if (webSocket.readyState === WebSocket.OPEN) webSocket.send(value); 
+      else break; 
+    } 
+  } catch (e) {} 
+  finally { 
+    try { reader.releaseLock(); } catch {} 
+    if (webSocket.readyState === WebSocket.OPEN) webSocket.close(); 
+  }
 }
 
 // ######################################################################
@@ -155,12 +200,15 @@ async function Cron_Job(env) {
   const raw = await env.KV.get('FALLBACK_IPS', { type: 'json' });
   if (!raw || !raw.length) return;
 
+  // 格式化旧数据
   let nodes = raw.map(item => typeof item === 'string' ? { ip: item, lat: -1, fails: 0, info: {}, ts: 0 } : item);
 
+  // 每次随机抽取 8 个节点进行巡检
   const candidates = nodes.sort(() => Math.random() - 0.5).slice(0, 8);
   
   await Promise.all(candidates.map(async (node) => {
-    const res = await Admin_SingleTest(node.ip, false);
+    // 使用精准检测
+    const res = await Admin_SingleTest(node.ip, false); // 定时任务不一定需要测地理位置，省资源
     if (res.success) {
       node.lat = res.latency;
       node.fails = 0;
@@ -169,16 +217,18 @@ async function Cron_Job(env) {
       node.lat = -1;
       node.fails = (node.fails || 0) + 1;
     }
+    // 更新原列表
     const idx = nodes.findIndex(n => n.ip === node.ip);
     if(idx !== -1) nodes[idx] = node;
   }));
 
+  // 移除超过失败阈值的节点
   const validNodes = nodes.filter(n => (n.fails || 0) < MAX_FAILURES);
   await env.KV.put('FALLBACK_IPS', JSON.stringify(validNodes));
 }
 
 // ######################################################################
-// 区域 C: API
+// 区域 C: API & 检测逻辑 (集成 Testspeed 逻辑)
 // ######################################################################
 async function Admin_Handler(request, env, isKvBound) {
   const url = new URL(request.url);
@@ -193,6 +243,7 @@ async function Admin_Api(request, env, isKvBound) {
   if (token !== TOKEN) return new Response(JSON.stringify({ error: 'Unauthorized' }), { status: 401 });
   const headers = { 'Content-Type': 'application/json', 'Cache-Control': 'no-store' };
 
+  // 获取列表
   if (url.pathname === '/api/list') {
     if (!isKvBound) {
         const wrapped = FIXED_FALLBACK_IPS.map(ip => ({ ip, lat: -1, fails: 0, info: {}, ts: 0 }));
@@ -204,6 +255,7 @@ async function Admin_Api(request, env, isKvBound) {
     return new Response(JSON.stringify({ source: 'kv', nodes: normalized }), { headers });
   }
 
+  // 单点测速
   if (url.pathname === '/api/test-single') {
     const ip = url.searchParams.get('ip');
     if(!ip) return new Response(JSON.stringify({ status: 'fail' }), { headers });
@@ -213,6 +265,7 @@ async function Admin_Api(request, env, isKvBound) {
   
   if (!isKvBound) return new Response(JSON.stringify({ error: 'KV_MISSING' }), { status: 500 });
   
+  // KV 写操作
   let currentList = (await env.KV.get('FALLBACK_IPS', { type: 'json' })) || [];
   currentList = currentList.map(item => typeof item === 'string' ? { ip: item, lat: -1, fails: 0, info: {}, ts: 0 } : item);
 
@@ -253,35 +306,81 @@ async function Admin_Api(request, env, isKvBound) {
   return new Response('404', { status: 404 });
 }
 
+// === 高级双重测速 (Testspeed 逻辑集成) ===
 async function Admin_DualTest(ipStr) {
+  // 第一次测试：含 Geo 信息获取
   const r1 = await Admin_SingleTest(ipStr, true); 
   if (!r1.success) return r1; 
+  
+  // 间隔 100ms 进行第二次测试
   await new Promise(r => setTimeout(r, 100));
   const r2 = await Admin_SingleTest(ipStr, false); 
+  
+  // 取两次测试的平均延迟
   const avg = Math.round((r1.latency + (r2.success ? r2.latency : r1.latency)) / 2);
-  return { status: 'ok', success: true, latency: avg, is_cf: r1.is_cf, country: r1.country, isp: r1.isp, type: r1.type };
+  
+  return { 
+    status: 'ok', 
+    success: true, 
+    latency: avg, 
+    is_cf: r1.is_cf, 
+    country: r1.country, 
+    isp: r1.isp, 
+    type: r1.type 
+  };
 }
 
+// === 单次精准测速核心 ===
 async function Admin_SingleTest(ipStr, checkGeo = true) {
   const { host, port } = Utils_ParseAddr(ipStr);
-  let socket; const start = Date.now();
+  let socket; 
+  const start = Date.now();
+  
   try {
+    // 1. TCP 连接测试
     socket = connect({ hostname: host, port: port || 443 }, { secureTransport: 'off', allowHalfOpen: false });
-    await Promise.race([socket.opened, new Promise((_, r) => setTimeout(() => r(new Error('TIMEOUT')), 2500))]);
+    
+    // 设置 2.5秒 连接超时 (过滤慢速节点)
+    await Promise.race([
+        socket.opened, 
+        new Promise((_, r) => setTimeout(() => r(new Error('TIMEOUT')), 2500))
+    ]);
+    
+    // 记录 TCP 握手时间 (最准确的延迟指标)
     const tcpTime = Date.now() - start;
-    const writer = socket.writable.getWriter(); const reader = socket.readable.getReader();
+    
+    // 2. HTTP 协议验证 (确保是 CF 节点)
+    const writer = socket.writable.getWriter(); 
+    const reader = socket.readable.getReader();
+    
+    // 发送 HEAD 请求
     const reqStr = `HEAD / HTTP/1.1\r\nHost: www.cloudflare.com\r\nUser-Agent: CF-Worker-Test\r\nConnection: close\r\n\r\n`;
     await writer.write(new TextEncoder().encode(reqStr));
-    const { value, done } = await Promise.race([reader.read(), new Promise((_, r) => setTimeout(() => r(new Error('READ_TIMEOUT')), 1500))]);
-    writer.releaseLock(); reader.releaseLock(); socket.close();
-    if (done || !value) throw new Error('EMPTY');
+    
+    // 读取响应，超时 1.5秒
+    const { value, done } = await Promise.race([
+        reader.read(), 
+        new Promise((_, r) => setTimeout(() => r(new Error('READ_TIMEOUT')), 1500))
+    ]);
+    
+    writer.releaseLock(); 
+    reader.releaseLock(); 
+    socket.close();
+    
+    if (done || !value) throw new Error('EMPTY_RESPONSE');
+    
     const text = new TextDecoder().decode(value);
+    // 验证 Server 头
     const isCf = /Server:\s*cloudflare/i.test(text);
 
+    // 3. 地理位置信息获取 (仅在需要时执行)
     let geo = { country: '', isp: '', type: 'unknown' };
     if(checkGeo) {
       try {
-        const geoRes = await fetch(`http://ip-api.com/json/${host}?fields=status,countryCode,isp,hosting`, { headers: { 'User-Agent': 'CF-Worker-Test' } });
+        const geoRes = await fetch(`http://ip-api.com/json/${host}?fields=status,countryCode,isp,hosting`, { 
+            headers: { 'User-Agent': 'CF-Worker-Test' },
+            cf: { cacheTtl: 86400, cacheEverything: true } // 尝试利用 CF 缓存加速查询
+        });
         const geoData = await geoRes.json();
         if(geoData.status === 'success') {
           geo.country = geoData.countryCode;
@@ -290,6 +389,7 @@ async function Admin_SingleTest(ipStr, checkGeo = true) {
         }
       } catch(e) {}
     }
+    
     return { success: true, latency: tcpTime, is_cf: isCf, ...geo };
   } catch (e) {
     if(socket) try{socket.close()}catch{}
@@ -298,7 +398,7 @@ async function Admin_SingleTest(ipStr, checkGeo = true) {
 }
 
 // ######################################################################
-// 区域 D: 面板 (2025 UX Enhanced - 强互交版)
+// 区域 D: 面板 (2025 UX Enhanced - 强交互版)
 // ######################################################################
 async function Admin_Panel(request, env, isKvBound) {
   const html = `
@@ -306,7 +406,7 @@ async function Admin_Panel(request, env, isKvBound) {
 <html lang="zh-CN">
 <head>
 <meta charset="UTF-8"><meta name="viewport" content="width=device-width, initial-scale=1">
-<title>节点管理 Pro Max (UX Fix)</title>
+<title>节点管理 Pro Max (集成增强检测)</title>
 <style>
 :root{
   --p:#3b82f6; --bg:#f8fafc; --card:#ffffff; --txt:#0f172a; --sec:#64748b;
