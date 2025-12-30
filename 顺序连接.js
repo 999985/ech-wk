@@ -3,10 +3,9 @@ import { connect } from 'cloudflare:sockets';
 // ==========================================
 // 1. 配置区域
 // ==========================================
-const FIXED_FALLBACK_IPS = []; // 静态兜底IP，例如 ["1.1.1.1:443", "8.8.8.8:443"]
+const FIXED_FALLBACK_IPS = []; // 静态兜底IP
 const TOKEN = '1'; 
 const MAX_FAILURES = 5;
-const HOME_LATENCY_LIMIT = 100;
 
 export default {
   async fetch(request, env, ctx) {
@@ -36,7 +35,7 @@ export default {
 };
 
 // ######################################################################
-// 区域 A: 代理核心 (重构：直连 -> 优选家宽 -> 优选机房 -> 静态兜底)
+// 区域 A: 代理核心 (优先级：SOCKS5 -> 直连 -> 优选节点 -> 兜底)
 // ######################################################################
 async function Proxy_Handler(request, env, ctx) {
   const protocolHeader = request.headers.get('Sec-WebSocket-Protocol');
@@ -69,7 +68,7 @@ async function Proxy_HandleSession(webSocket, env) {
         const parts = Utils_ParseTarget(data);
         if (!parts) return close();
         
-        // 核心：顺序竞速连接
+        // 建立连接
         remoteSocket = await Proxy_RaceConnect(parts.host, parts.port, env);
         if (!remoteSocket) return close();
         
@@ -87,51 +86,130 @@ async function Proxy_HandleSession(webSocket, env) {
 async function Proxy_RaceConnect(host, port, env) {
   const options = { secureTransport: 'off', allowHalfOpen: false, noDelay: true };
 
-  // 1. 尝试直连
+  // ============================================================
+  // 优先级 1: SOCKS5 代理 (强制优先)
+  // ============================================================
+  if (env && env.KV) {
+    try {
+      // 每次连接前读取配置 (Cloudflare KV 读取极快，通常会有缓存)
+      const socksConf = await env.KV.get('SOCKS_CONF', { type: 'json' });
+      if (socksConf && socksConf.enabled && socksConf.host && socksConf.port) {
+        // 尝试通过 SOCKS5 握手并连接目标
+        try {
+            const s5Socket = await Socks5_Connect(socksConf, host, port);
+            if (s5Socket) return s5Socket; // 成功！直接返回，不走下面的直连
+        } catch(s5Err) {
+            // SOCKS5 连接失败，仅在后台记录或忽略，继续向下执行降级策略
+            // console.log('SOCKS5 Failed, fallback to direct/nodes', s5Err);
+        }
+      }
+    } catch (err) {}
+  }
+
+  // ============================================================
+  // 优先级 2: Worker 直连 (作为 SOCKS5 失败后的第一备选)
+  // ============================================================
   try {
     const s = connect({ hostname: host, port: port }, options);
     await s.opened; return s;
   } catch (e) {}
 
-  // 2. 从 KV 中按优先级尝试
+  // ============================================================
+  // 优先级 3: 优选节点 (KV 中的 IP)
+  // ============================================================
   if (env && env.KV) {
     const raw = await env.KV.get('FALLBACK_IPS', { type: 'json' });
     if (raw && raw.length) {
-      // 过滤有效节点
       const validNodes = raw.filter(n => n.lat > 0);
-
-      // --- 2.1 家宽节点：最快1 -> 最快2 ... ---
-      const homeNodes = validNodes
-        .filter(n => n.info?.type === 'home')
-        .sort((a, b) => a.lat - b.lat);
-      
+      // 家宽优先
+      const homeNodes = validNodes.filter(n => n.info?.type === 'home').sort((a, b) => a.lat - b.lat);
       for (const node of homeNodes) {
-        try {
-          return await Proxy_ConnectTo(host, port, node.ip, options);
-        } catch (err) {}
+        try { return await Proxy_ConnectTo(host, port, node.ip, options); } catch (err) {}
       }
-
-      // --- 2.2 机房节点：最快1 -> 最快2 ... ---
-      const centerNodes = validNodes
-        .filter(n => n.info?.type !== 'home')
-        .sort((a, b) => a.lat - b.lat);
-      
+      // 机房其次
+      const centerNodes = validNodes.filter(n => n.info?.type !== 'home').sort((a, b) => a.lat - b.lat);
       for (const node of centerNodes) {
-        try {
-          return await Proxy_ConnectTo(host, port, node.ip, options);
-        } catch (err) {}
+        try { return await Proxy_ConnectTo(host, port, node.ip, options); } catch (err) {}
       }
     }
   }
 
-  // 3. 静态兜底 IP
+  // ============================================================
+  // 优先级 4: 静态兜底 IP
+  // ============================================================
   for (const fixedIp of FIXED_FALLBACK_IPS) {
-    try {
-      return await Proxy_ConnectTo(host, port, fixedIp, options);
-    } catch (err) {}
+    try { return await Proxy_ConnectTo(host, port, fixedIp, options); } catch (err) {}
   }
 
   return null;
+}
+
+// ============ SOCKS5 协议实现 ============
+async function Socks5_Connect(conf, targetHost, targetPort) {
+  // 1. 连接到 SOCKS5 服务器
+  const socket = connect({ hostname: conf.host, port: parseInt(conf.port) }, { secureTransport: 'off' });
+  
+  // 设定 3秒 超时，避免拖慢后续 fallback
+  const timeout = new Promise((_, reject) => setTimeout(() => reject(new Error('Timeout')), 3000));
+  await Promise.race([socket.opened, timeout]);
+
+  const writer = socket.writable.getWriter();
+  const reader = socket.readable.getReader();
+
+  try {
+    // 2. 握手: Client Hello
+    await writer.write(new Uint8Array([0x05, 0x02, 0x00, 0x02])); // 支持 无认证 和 用户名密码
+    
+    let res = await Promise.race([reader.read(), timeout]);
+    if (res.done || res.value.length < 2 || res.value[0] !== 0x05) throw new Error('Handshake Error');
+
+    const authMethod = res.value[1];
+
+    // 3. 认证处理
+    if (authMethod === 0x02) {
+      if (!conf.user || !conf.pass) throw new Error('Auth Required');
+      const u = new TextEncoder().encode(conf.user);
+      const p = new TextEncoder().encode(conf.pass);
+      const authPacket = new Uint8Array(3 + u.length + p.length);
+      authPacket[0] = 0x01; 
+      authPacket[1] = u.length; 
+      authPacket.set(u, 2);
+      authPacket[2 + u.length] = p.length; 
+      authPacket.set(p, 3 + u.length);
+      
+      await writer.write(authPacket);
+      res = await Promise.race([reader.read(), timeout]);
+      if (res.done || res.value[1] !== 0x00) throw new Error('Auth Failed');
+    } else if (authMethod !== 0x00) {
+      throw new Error('Unsupported Auth Method');
+    }
+
+    // 4. 请求连接目标 (Connect)
+    const d = new TextEncoder().encode(targetHost);
+    const req = new Uint8Array(7 + d.length);
+    req[0] = 0x05; req[1] = 0x01; req[2] = 0x00; req[3] = 0x03; // CMD=CONNECT, ATYP=DOMAIN
+    req[4] = d.length;
+    req.set(d, 5);
+    const pVal = parseInt(targetPort);
+    req[5 + d.length] = (pVal >> 8) & 0xff;
+    req[6 + d.length] = pVal & 0xff;
+
+    await writer.write(req);
+    res = await Promise.race([reader.read(), timeout]);
+    
+    // Server Reply: 0x05 0x00 (Success)
+    if (res.done || res.value[1] !== 0x00) throw new Error('Socks5 Connect Failed');
+
+    // 释放锁，返回 socket 供 Pipe 使用
+    writer.releaseLock();
+    reader.releaseLock();
+    return socket;
+
+  } catch (e) {
+    try { writer.releaseLock(); reader.releaseLock(); } catch {}
+    socket.close();
+    throw e;
+  }
 }
 
 async function Proxy_ConnectTo(ogHost, ogPort, fallbackStr, options) {
@@ -145,7 +223,7 @@ async function Proxy_Pump(reader, webSocket) {
 }
 
 // ######################################################################
-// 区域 B: Cron Job (自动巡检)
+// 区域 B: Cron Job
 // ######################################################################
 async function Cron_Job(env) {
   const raw = await env.KV.get('FALLBACK_IPS', { type: 'json' });
@@ -163,7 +241,7 @@ async function Cron_Job(env) {
 }
 
 // ######################################################################
-// 区域 C: API (含优化的测速逻辑)
+// 区域 C: API
 // ######################################################################
 async function Admin_Handler(request, env, isKvBound) {
   const url = new URL(request.url);
@@ -179,14 +257,31 @@ async function Admin_Api(request, env, isKvBound) {
 
   if (url.pathname === '/api/list') {
     const kvData = isKvBound ? (await env.KV.get('FALLBACK_IPS', { type: 'json' })) : null;
-    return new Response(JSON.stringify({ source: isKvBound ? (kvData?'kv':'kv_empty') : 'system', nodes: kvData || [] }), { headers });
+    const socksConf = isKvBound ? (await env.KV.get('SOCKS_CONF', { type: 'json' })) : null;
+    return new Response(JSON.stringify({ 
+      source: isKvBound ? (kvData?'kv':'kv_empty') : 'system', 
+      nodes: kvData || [],
+      socksStatus: (socksConf && socksConf.enabled) ? 'on' : 'off'
+    }), { headers });
   }
-  if (url.pathname === '/api/test-single') {
-    return new Response(JSON.stringify(await Admin_DualTest(url.searchParams.get('ip'))), { headers });
+
+  if (url.pathname === '/api/socks-get') {
+    if (!isKvBound) return new Response('{}', { headers });
+    return new Response(JSON.stringify(await env.KV.get('SOCKS_CONF', { type: 'json' }) || {}), { headers });
   }
-  if (url.pathname === '/api/test-speed') {
-    return new Response(JSON.stringify(await Admin_SpeedMeasure(url.searchParams.get('ip'))), { headers });
+  if (url.pathname === '/api/socks-set') {
+    if (!isKvBound) return new Response('Err KV', { status: 500 });
+    await env.KV.put('SOCKS_CONF', JSON.stringify(await request.json()));
+    return new Response('OK', { headers });
   }
+  if (url.pathname === '/api/socks-test') {
+    const body = await request.json(); 
+    const res = await Admin_TestSocksConnection(body);
+    return new Response(JSON.stringify(res), { headers });
+  }
+
+  if (url.pathname === '/api/test-single') return new Response(JSON.stringify(await Admin_DualTest(url.searchParams.get('ip'))), { headers });
+  if (url.pathname === '/api/test-speed') return new Response(JSON.stringify(await Admin_SpeedMeasure(url.searchParams.get('ip'))), { headers });
 
   if (!isKvBound) return new Response(JSON.stringify({ error: 'KV_MISSING' }), { status: 500 });
   let list = (await env.KV.get('FALLBACK_IPS', { type: 'json' })) || [];
@@ -212,6 +307,24 @@ async function Admin_Api(request, env, isKvBound) {
   return new Response('404', { status: 404 });
 }
 
+async function Admin_TestSocksConnection(conf) {
+  if (!conf.host || !conf.port) return { success: false, msg: '参数不全' };
+  const start = Date.now();
+  let socket;
+  try {
+    socket = await Socks5_Connect(conf, 'www.google.com', 443);
+    const time = Date.now() - start;
+    if (socket) {
+      socket.close();
+      return { success: true, latency: time };
+    }
+    return { success: false, msg: '握手失败' };
+  } catch (e) {
+    if(socket) socket.close();
+    return { success: false, msg: e.message || '连接超时' };
+  }
+}
+
 async function Admin_DualTest(ipStr) {
   const r1 = await Admin_SingleTest(ipStr, true);
   if (!r1.success) return r1;
@@ -226,17 +339,13 @@ async function Admin_SingleTest(ipStr, checkGeo = true) {
     socket = connect({ hostname: host, port: port || 443 }, { secureTransport: 'off' });
     await Promise.race([socket.opened, new Promise((_, r) => setTimeout(() => r(new Error('T')), 2000))]);
     const tcpTime = Date.now() - start;
-    const writer = socket.writable.getWriter(), reader = socket.readable.getReader();
-    await writer.write(new TextEncoder().encode(`HEAD / HTTP/1.1\r\nHost: www.cloudflare.com\r\nConnection: close\r\n\r\n`));
-    const { value } = await Promise.race([reader.read(), new Promise((_, r) => setTimeout(() => r(new Error('R')), 1000))]);
-    writer.releaseLock(); reader.releaseLock(); socket.close();
-    const isCf = value ? new TextDecoder().decode(value).includes('cloudflare') : false;
+    socket.close();
     let geo = { country: '', isp: '', type: 'unknown' };
     if(checkGeo) {
       const gres = await fetch(`http://ip-api.com/json/${host}?fields=status,countryCode,isp,hosting`).then(r=>r.json()).catch(()=>({}));
       if(gres.status === 'success') geo = { country: gres.countryCode, isp: gres.isp, type: gres.hosting?'center':'home' };
     }
-    return { success: true, latency: tcpTime, is_cf: isCf, ...geo };
+    return { success: true, latency: tcpTime, ...geo };
   } catch (e) { if(socket) socket.close(); return { success: false, latency: -1 }; }
 }
 
@@ -263,7 +372,7 @@ async function Admin_SpeedMeasure(ipStr) {
 }
 
 // ######################################################################
-// 区域 D: 面板 (UX 完整版)
+// 区域 D: 面板
 // ######################################################################
 async function Admin_Panel(request, env, isKvBound) {
   const html = `
@@ -271,7 +380,7 @@ async function Admin_Panel(request, env, isKvBound) {
 <html lang="zh-CN">
 <head>
 <meta charset="UTF-8"><meta name="viewport" content="width=device-width, initial-scale=1">
-<title>节点管理 Pro Max (集成增强检测)</title>
+<title>节点管理 Pro Max</title>
 <style>
 :root{
   --p:#3b82f6; --bg:#f8fafc; --card:#ffffff; --txt:#0f172a; --sec:#64748b;
@@ -286,12 +395,15 @@ body{font-family:-apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-ser
 .card{background:var(--card);border-radius:16px;padding:20px;margin-bottom:20px;box-shadow:var(--sd);border:1px solid var(--brd);}
 h1{margin:0 0 16px;font-size:1.4rem;display:flex;gap:12px;align-items:center;font-weight:800;letter-spacing:-0.5px;}
 .badge{font-size:0.75rem;padding:4px 10px;border-radius:20px;background:var(--brd);color:var(--sec);font-weight:600;}
-.badge.kv{background:#dcfce7;color:#15803d;} .badge.err{background:#fee2e2;color:#991b1b;}
+.badge.kv{background:#dcfce7;color:#15803d;} 
+.badge.s5{background:#e0f2fe;color:#0369a1;display:none;} 
+.badge.s5.on{display:inline-flex;}
 .btn{padding:8px 16px;border:none;border-radius:8px;cursor:pointer;color:#fff;font-weight:600;font-size:0.9rem;display:inline-flex;align-items:center;gap:6px;transition:0.2s;}
 .btn:hover:not(:disabled){filter:brightness(1.08);transform:translateY(-1px);}
 .p{background:var(--p);} .r{background:var(--red);} .g{background:var(--green);} .w{background:var(--warn);} .s{background:var(--sec);}
 .o{background:transparent;border:1px solid var(--brd);color:var(--txt);}
 textarea{width:100%;height:100px;padding:12px;border:1px solid var(--brd);border-radius:10px;background:var(--bg);color:var(--txt);margin-bottom:12px;font-family:monospace;}
+input[type=text],input[type=password],input[type=number]{width:100%;padding:10px;border:1px solid var(--brd);border-radius:8px;background:var(--bg);color:var(--txt);margin-bottom:12px;}
 .stats-bar{display:flex;gap:15px;flex-wrap:wrap;padding:12px;background:var(--bg);border-radius:10px;border:1px solid var(--brd);margin-bottom:16px;}
 .stat-item{display:flex;flex-direction:column;}
 .stat-lbl{font-size:0.75rem;color:var(--sec);}
@@ -316,15 +428,22 @@ textarea{width:100%;height:100px;padding:12px;border:1px solid var(--brd);border
 .modal.show{display:flex;}
 .m-box{background:var(--card);width:90%;max-width:450px;border-radius:16px;padding:24px;}
 .toast{position:fixed;top:30px;left:50%;transform:translateX(-50%);background:rgba(0,0,0,0.85);color:#fff;padding:8px 16px;border-radius:20px;z-index:100;}
+.form-grp{margin-bottom:10px;}
+.form-lbl{font-size:0.85rem;margin-bottom:4px;color:var(--sec);display:block;}
 </style>
 </head>
 <body>
 <div id="tBox"></div>
 <div class="card">
-  <h1>🚀 节点管理中心 <span id="kvStatus" class="badge">Checking...</span></h1>
+  <h1>
+    🚀 节点管理中心 
+    <span id="kvStatus" class="badge">Checking...</span>
+    <span id="s5Status" class="badge s5">SOCKS5 启用</span>
+  </h1>
   <textarea id="inp" placeholder="粘贴节点 IP:Port..."></textarea>
-  <div style="display:flex;gap:10px;">
+  <div style="display:flex;gap:10px;flex-wrap:wrap;">
     <button class="btn p" id="addBtn" onclick="addNodes()">➕ 添加节点</button>
+    <button class="btn o" onclick="openSocks()">⚙️ SOCKS5 设置 (落地)</button>
     <button class="btn s" onclick="openExp()">💾 导出</button>
     <button class="btn o" style="color:var(--red)" onclick="openReset()">⚠️ 清空</button>
   </div>
@@ -364,6 +483,44 @@ textarea{width:100%;height:100px;padding:12px;border:1px solid var(--brd);border
 
 <div id="modal" class="modal"><div class="m-box" id="mContent"></div></div>
 
+<!-- SOCKS 设置弹窗模板 -->
+<div id="tplSocks" style="display:none">
+  <h3>配置 SOCKS5 出口 (Landing IP)</h3>
+  <div style="font-size:0.8rem;color:var(--sec);margin-bottom:10px;background:var(--bg);padding:8px;border-radius:6px;">
+    注意：启用后，所有流量将优先尝试通过此代理转发。此代理即为最终的落地IP。
+  </div>
+  <div class="form-grp">
+    <label class="form-lbl">Host (IP or Domain)</label>
+    <input type="text" id="s5Host" placeholder="1.2.3.4">
+  </div>
+  <div class="form-grp">
+    <label class="form-lbl">Port</label>
+    <input type="number" id="s5Port" placeholder="1080">
+  </div>
+  <div class="form-grp">
+    <label class="form-lbl">Username (Optional)</label>
+    <input type="text" id="s5User">
+  </div>
+  <div class="form-grp">
+    <label class="form-lbl">Password (Optional)</label>
+    <input type="password" id="s5Pass">
+  </div>
+  
+  <div style="display:flex;justify-content:space-between;align-items:center;margin:15px 0;">
+    <div class="form-grp" style="display:flex;align-items:center;gap:10px;margin:0;">
+      <input type="checkbox" id="s5En" style="width:20px;height:20px;">
+      <label for="s5En" style="font-weight:600">启用此代理</label>
+    </div>
+    <button class="btn o" id="btnTestSocks" onclick="testSocksConf()">⚡ 测试连通性</button>
+  </div>
+  <div id="s5Res" style="margin-bottom:10px;font-size:0.9rem;font-weight:bold;text-align:right"></div>
+
+  <div style="margin-top:20px;display:flex;gap:10px;justify-content:flex-end;border-top:1px solid var(--brd);padding-top:15px;">
+    <button class="btn o" onclick="closeModal()">取消</button>
+    <button class="btn p" onclick="saveSocks()">保存配置</button>
+  </div>
+</div>
+
 <script>
 const T='${TOKEN}', API='/api', CN_MAP = {
     'CN':'中国','HK':'香港','MO':'澳门','TW':'台湾','JP':'日本','KR':'韩国','SG':'新加坡','US':'美国','GB':'英国','FR':'法国','DE':'德国','NL':'荷兰','RU':'俄罗斯','AU':'澳大利亚','CA':'加拿大'
@@ -376,6 +533,10 @@ async function init(){
   const b = document.getElementById('kvStatus');
   b.className = res.source==='kv'?'badge kv':'badge err';
   b.innerText = res.source==='kv'?'KV 正常':(res.source==='system'?'无 KV':'KV 为空');
+  
+  const s = document.getElementById('s5Status');
+  if(res.socksStatus === 'on') s.classList.add('on'); else s.classList.remove('on');
+  
   allNodes = res.nodes || [];
   applyFilter();
 }
@@ -504,9 +665,73 @@ function copy(t){ navigator.clipboard.writeText(t); toast('已复制'); }
 function toast(m){ const d=document.createElement('div');d.className='toast';d.innerText=m;document.body.appendChild(d);setTimeout(()=>d.remove(),2000); }
 function openExp(){ showModal('导出节点', \`<textarea style="width:100%;height:200px">\${allNodes.filter(n=>n.lat>0).map(n=>n.ip).join('\\n')}</textarea>\`); }
 function openReset(){ if(confirm('确定清空数据?')) fetch(\`\${API}/reset?token=\${T}\`,{method:'POST'}).then(init); }
+
+async function openSocks(){
+  const m = document.getElementById('modal');
+  m.classList.add('show');
+  document.getElementById('mContent').innerHTML = document.getElementById('tplSocks').innerHTML;
+  try {
+    const res = await fetch(\`\${API}/socks-get?token=\${T}\`).then(r=>r.json());
+    if(res){
+      document.getElementById('s5Host').value = res.host||'';
+      document.getElementById('s5Port').value = res.port||'';
+      document.getElementById('s5User').value = res.user||'';
+      document.getElementById('s5Pass').value = res.pass||'';
+      document.getElementById('s5En').checked = !!res.enabled;
+    }
+  } catch(e){ toast('读取配置失败'); }
+}
+
+async function testSocksConf() {
+  const btn = document.getElementById('btnTestSocks');
+  const resBox = document.getElementById('s5Res');
+  const conf = {
+    host: document.getElementById('s5Host').value,
+    port: document.getElementById('s5Port').value,
+    user: document.getElementById('s5User').value,
+    pass: document.getElementById('s5Pass').value
+  };
+  
+  if(!conf.host || !conf.port) return toast('请先填写 Host 和 Port');
+  
+  btn.disabled = true; 
+  btn.innerText = 'Testing...';
+  resBox.innerHTML = '';
+
+  try {
+    const r = await fetch(\`\${API}/socks-test?token=\${T}\`, {
+        method: 'POST',
+        body: JSON.stringify(conf)
+    }).then(res => res.json());
+
+    if(r.success) {
+      resBox.innerHTML = \`<span style="color:var(--green)">✅ 连接成功 (延迟: \${r.latency}ms)</span>\`;
+    } else {
+      resBox.innerHTML = \`<span style="color:var(--red)">❌ 连接失败: \${r.msg}</span>\`;
+    }
+  } catch(e) {
+    resBox.innerHTML = \`<span style="color:var(--red)">❌ 请求错误</span>\`;
+  }
+  btn.disabled = false;
+  btn.innerText = '⚡ 测试连通性';
+}
+
+async function saveSocks(){
+  const data = {
+    host: document.getElementById('s5Host').value,
+    port: document.getElementById('s5Port').value,
+    user: document.getElementById('s5User').value,
+    pass: document.getElementById('s5Pass').value,
+    enabled: document.getElementById('s5En').checked
+  };
+  await fetch(\`\${API}/socks-set?token=\${T}\`, {method:'POST', body:JSON.stringify(data)});
+  closeModal(); toast('配置已保存'); init();
+}
+
+function closeModal(){ document.getElementById('modal').classList.remove('show'); }
 function showModal(t, b){
   const m=document.getElementById('modal');
-  document.getElementById('mContent').innerHTML=\`<h3>\${t}</h3>\${b}<br><button class="btn s" onclick="document.getElementById('modal').classList.remove('show')">关闭</button>\`;
+  document.getElementById('mContent').innerHTML=\`<h3>\${t}</h3>\${b}<br><button class="btn s" onclick="closeModal()">关闭</button>\`;
   m.classList.add('show');
 }
 init();
