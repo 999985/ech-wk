@@ -3,7 +3,7 @@ import { connect } from 'cloudflare:sockets';
 // ==========================================
 // 1. 配置区域
 // ==========================================
-const CF_FALLBACK_IPS = ['ProxyIP.CMLiussss.net'];// cm维护
+const FIXED_FALLBACK_IPS = []; // 静态兜底IP
 const TOKEN = '1'; 
 const MAX_FAILURES = 5;
 
