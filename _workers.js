@@ -3,7 +3,7 @@ import { connect } from 'cloudflare:sockets';
 // ==========================================
 // 1. 配置区域
 // ==========================================
-const FIXED_FALLBACK_IPS = ['ProxyIP.CMLiussss.net'];
+const FIXED_FALLBACK_IPS = []; // 静态兜底IP
 const TOKEN = '1'; 
 const MAX_FAILURES = 5;
 
@@ -281,21 +281,40 @@ async function Admin_Api(request, env, isKvBound) {
   return new Response('404', { status: 404 });
 }
 
+// ==========================================
 async function Admin_TestSocksConnection(conf) {
   if (!conf.host || !conf.port) return { success: false, msg: '参数不全' };
-  const start = Date.now();
-  let socket;
-  try {
-    socket = await Socks5_Connect(conf, 'www.google.com', 443);
-    const time = Date.now() - start;
-    if (socket) {
-      socket.close();
-      return { success: true, latency: time };
+  
+  let totalTime = 0;
+  let successCount = 0;
+  let lastErr = null;
+
+  // 循环测速 3 次
+  for (let i = 0; i < 3; i++) {
+    const start = Date.now();
+    let socket;
+    try {
+      // 尝试连接 google.com:443
+      socket = await Socks5_Connect(conf, 'www.google.com', 443);
+      const time = Date.now() - start;
+      if (socket) {
+        socket.close();
+        totalTime += time;
+        successCount++;
+      }
+    } catch (e) {
+      if (socket) socket.close();
+      lastErr = e;
     }
-    return { success: false, msg: '握手失败' };
-  } catch (e) {
-    if(socket) socket.close();
-    return { success: false, msg: e.message || '连接超时' };
+    // 每次间隔 200ms 避免过快
+    if(i < 2) await new Promise(r => setTimeout(r, 200)); 
+  }
+
+  if (successCount > 0) {
+    // 取平均延迟
+    return { success: true, latency: Math.round(totalTime / successCount) };
+  } else {
+    return { success: false, msg: lastErr ? (lastErr.message || '连接超时') : '所有尝试均失败' };
   }
 }
 
@@ -348,6 +367,7 @@ async function Admin_SpeedMeasure(ipStr) {
 // ######################################################################
 // 区域 D: 面板
 // ######################################################################
+// ==========================================
 async function Admin_Panel(request, env, isKvBound) {
   const html = `
 <!DOCTYPE html>
@@ -401,10 +421,23 @@ input[type=text],input[type=password],input[type=number]{width:100%;padding:10px
 .bar-fill{height:100%; width:0; transition:width 0.2s; background:var(--p);}
 .modal{position:fixed;top:0;left:0;width:100%;height:100%;background:rgba(0,0,0,0.5);z-index:99;display:none;justify-content:center;align-items:center;backdrop-filter:blur(3px);}
 .modal.show{display:flex;}
-.m-box{background:var(--card);width:90%;max-width:450px;border-radius:16px;padding:24px;}
+.m-box{background:var(--card);width:90%;max-width:600px;border-radius:16px;padding:24px;max-height:85vh;overflow-y:auto;}
 .toast{position:fixed;top:30px;left:50%;transform:translateX(-50%);background:rgba(0,0,0,0.85);color:#fff;padding:8px 16px;border-radius:20px;z-index:100;}
 .form-grp{margin-bottom:10px;}
 .form-lbl{font-size:0.85rem;margin-bottom:4px;color:var(--sec);display:block;}
+
+/* Socks5 列表样式 */
+.s5-list { display: flex; flex-direction: column; gap: 8px; margin-top: 15px; }
+.s5-item { border: 1px solid var(--brd); border-radius: 8px; padding: 10px; display: flex; justify-content: space-between; align-items: center; background: var(--bg); font-size: 0.85rem; transition:0.2s;}
+.s5-item.active { border-color: var(--green); background: rgba(16, 185, 129, 0.05); }
+.s5-info { display: flex; flex-direction: column; gap: 2px; flex:1; overflow:hidden;}
+.s5-host { font-family: monospace; font-weight: bold; }
+.s5-tag { font-size: 0.75rem; color: var(--sec); }
+.s5-actions { display: flex; gap: 6px; margin-left:10px; }
+.btn-sm { padding: 4px 8px; font-size: 0.75rem; border-radius: 4px; }
+.s5-tools { display:flex; gap:8px; margin-bottom:10px; align-items:center; flex-wrap:wrap;}
+.spin { animation: spin 1s linear infinite; display:inline-block; }
+@keyframes spin { 100% { transform: rotate(360deg); } }
 </style>
 </head>
 <body>
@@ -461,38 +494,74 @@ input[type=text],input[type=password],input[type=number]{width:100%;padding:10px
 <!-- SOCKS 设置弹窗模板 -->
 <div id="tplSocks" style="display:none">
   <h3>配置 SOCKS5 出口 (Landing IP)</h3>
-  <div style="font-size:0.8rem;color:var(--sec);margin-bottom:10px;background:var(--bg);padding:8px;border-radius:6px;">
-    注意：启用后，所有流量将优先尝试通过此代理转发。此代理即为最终的落地IP。
-  </div>
-  <div class="form-grp">
-    <label class="form-lbl">Host (IP or Domain)</label>
-    <input type="text" id="s5Host" placeholder="1.2.3.4">
-  </div>
-  <div class="form-grp">
-    <label class="form-lbl">Port</label>
-    <input type="number" id="s5Port" placeholder="1080">
-  </div>
-  <div class="form-grp">
-    <label class="form-lbl">Username (Optional)</label>
-    <input type="text" id="s5User">
-  </div>
-  <div class="form-grp">
-    <label class="form-lbl">Password (Optional)</label>
-    <input type="password" id="s5Pass">
-  </div>
   
-  <div style="display:flex;justify-content:space-between;align-items:center;margin:15px 0;">
-    <div class="form-grp" style="display:flex;align-items:center;gap:10px;margin:0;">
-      <input type="checkbox" id="s5En" style="width:20px;height:20px;">
-      <label for="s5En" style="font-weight:600">启用此代理</label>
+  <div style="display:flex;justify-content:space-between;align-items:center;background:var(--bg);padding:10px;border-radius:8px;border:1px solid var(--brd);margin-bottom:15px;">
+    <div style="display:flex;flex-direction:column;">
+       <span style="font-weight:bold;font-size:0.9rem;">全局开关</span>
+       <span style="font-size:0.75rem;color:var(--sec);">启用后所有流量优先走代理</span>
     </div>
-    <button class="btn o" id="btnTestSocks" onclick="testSocksConf()">⚡ 测试连通性</button>
+    <label style="position:relative;display:inline-block;width:40px;height:22px;">
+      <input type="checkbox" id="s5En" style="opacity:0;width:0;height:0" onchange="toggleSocksEn()">
+      <span 
+      style="position:absolute; cursor:pointer; top:0; left:0; right:0; bottom:0; background-color:#ccc; border-radius:34px; transition:.4s" 
+      id="s5Slider" 
+      onclick="toggleSwitch(this)">
+    </span>
+    
+    <script>
+    function toggleSwitch(element) {
+      // 浅灰色：#ccc，绿色：#4CAF50
+      if (element.style.backgroundColor === 'rgb(204, 204, 204)' || element.style.backgroundColor === 'ccc') {
+        element.style.backgroundColor = '#4CAF50';
+      } else {
+        element.style.backgroundColor = '#ccc';
+      }
+    }
+    </script>    </label>
+    <style>#s5En:checked + #s5Slider {background-color: var(--green);} #s5En:checked + #s5Slider:before {transform: translateX(18px);} #s5Slider:before {position: absolute; content: ""; height: 16px; width: 16px; left: 3px; bottom: 3px; background-color: white; transition: .4s; border-radius: 50%;}</style>
   </div>
-  <div id="s5Res" style="margin-bottom:10px;font-size:0.9rem;font-weight:bold;text-align:right"></div>
+
+  <div class="form-grp">
+     <label class="form-lbl">当前生效配置</label>
+     <div style="background:var(--p);color:#fff;padding:10px;border-radius:8px;font-family:monospace;font-size:0.9rem;display:flex;justify-content:space-between;align-items:center;">
+        <span id="s5ActiveStr">未配置</span>
+        <span id="s5ActiveTag" class="tag" style="background:rgba(255,255,255,0.2);color:#fff;font-weight:normal;display:none;"></span>
+     </div>
+  </div>
+
+  <hr style="border:0;border-top:1px dashed var(--brd);margin:15px 0;">
+
+  <details>
+    <summary style="cursor:pointer;font-weight:600;margin-bottom:10px;color:var(--p);">📥 导入/添加新节点</summary>
+    <textarea id="s5Import" style="height:80px;font-size:0.8rem;" placeholder="支持格式：
+socks5://user:pass@1.1.1.1:1080#备注
+1.1.1.1:1080
+1.1.1.1:1080:user:pass
+user:pass@1.1.1.1:1080"></textarea>
+    <button class="btn o btn-sm" onclick="importSocksNodes()">解析并添加到列表</button>
+  </details>
+
+  <div style="margin-top:15px;">
+    <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:8px;">
+        <label class="form-lbl" style="margin:0">可用节点列表 (<span id="s5Count">0</span>)</label>
+        <div class="s5-tools">
+             <button class="btn g btn-sm" id="btnTestAll" onclick="testAllSocks()">⚡ 测速</button>
+             <button class="btn o btn-sm" onclick="sortSocks()">🔃 排序</button>
+             <button class="btn r btn-sm" onclick="cleanInvalidSocks()">🧹 删无效</button>
+             <button class="btn s btn-sm" onclick="exportSocksNodes()">📤 导出</button>
+        </div>
+    </div>
+    
+    <div style="max-height:300px;overflow-y:auto;border:1px solid var(--brd);border-radius:8px;padding:5px;background:var(--bg);">
+       <div class="s5-list" id="s5ListArea">
+           <!-- JS 渲染列表 -->
+       </div>
+    </div>
+    <div style="text-align:right;margin-top:5px;"><button class="btn s btn-sm" style="padding:2px 6px;font-size:0.7rem;" onclick="clearSocksList()">清空列表</button></div>
+  </div>
 
   <div style="margin-top:20px;display:flex;gap:10px;justify-content:flex-end;border-top:1px solid var(--brd);padding-top:15px;">
-    <button class="btn o" onclick="closeModal()">取消</button>
-    <button class="btn p" onclick="saveSocks()">保存配置</button>
+    <button class="btn s" onclick="closeModal()">关闭</button>
   </div>
 </div>
 
@@ -502,6 +571,8 @@ const T='${TOKEN}', API='/api', CN_MAP = {
 };
 
 let allNodes=[], viewNodes=[], curFilter='all', curPage=1, pageSize=24;
+// SOCKS5 相关全局变量
+let socksData = { enabled: false, host: '', port: 0, user: '', pass: '', tag: '', list: [] };
 
 async function init(){
   const res = await fetch(\`\${API}/list?token=\${T}&t=\${Date.now()}\`).then(r=>r.json());
@@ -509,6 +580,7 @@ async function init(){
   b.className = res.source==='kv'?'badge kv':'badge err';
   b.innerText = res.source==='kv'?'KV 正常':(res.source==='system'?'无 KV':'KV 为空');
   
+  // 更新 SOCKS 状态指示器
   const s = document.getElementById('s5Status');
   if(res.socksStatus === 'on') s.classList.add('on'); else s.classList.remove('on');
   
@@ -516,10 +588,7 @@ async function init(){
   applyFilter();
 }
 
-function onSearch() {
-  curPage = 1; // 搜索时重置页码
-  applyFilter();
-}
+function onSearch() { curPage = 1; applyFilter(); }
 
 function applyFilter(){
   const k = document.getElementById('sch').value.toLowerCase();
@@ -546,16 +615,11 @@ function updateStats(){
 function render(){
   const g = document.getElementById('grid'), p = document.getElementById('pager');
   const totalPg = Math.ceil(viewNodes.length/pageSize) || 1;
-  
-  // 修正页码越界
-  if(curPage > totalPg) curPage = totalPg;
-  if(curPage < 1) curPage = 1;
+  if(curPage > totalPg) curPage = totalPg; if(curPage < 1) curPage = 1;
 
   const list = viewNodes.slice((curPage-1)*pageSize, curPage*pageSize);
   p.style.display = viewNodes.length>pageSize?'flex':'none';
   document.getElementById('pgTxt').innerText = \`\${curPage} / \${totalPg}\`;
-  
-  // 按钮禁用状态
   document.getElementById('btnPrev').disabled = curPage === 1;
   document.getElementById('btnNext').disabled = curPage === totalPg;
 
@@ -648,17 +712,11 @@ function cleanBad(){
 }
 
 function setFilter(f,el){ curFilter=f; document.querySelectorAll('.tab').forEach(t=>t.classList.remove('active')); el.classList.add('active'); curPage=1; applyFilter(); }
-
 function chPage(d){
   const totalPg = Math.ceil(viewNodes.length/pageSize) || 1;
   let next = curPage + d;
-  if(next >= 1 && next <= totalPg) {
-    curPage = next;
-    render();
-    window.scrollTo({top: 400, behavior: 'smooth'});
-  }
+  if(next >= 1 && next <= totalPg) { curPage = next; render(); window.scrollTo({top: 400, behavior: 'smooth'}); }
 }
-
 function sync(){ fetch(\`\${API}/update-all?token=\${T}\`,{method:'POST',body:JSON.stringify({nodes:allNodes})}); }
 function copy(t){ navigator.clipboard.writeText(t); toast('已复制'); }
 function toast(m){ const d=document.createElement('div');d.className='toast';d.innerText=m;document.body.appendChild(d);setTimeout(()=>d.remove(),2000); }
@@ -674,70 +732,7 @@ function openExp(){
     </div>
   \`, true);
 }
-
 function openReset(){ if(confirm('确定清空数据?')) fetch(\`\${API}/reset?token=\${T}\`,{method:'POST'}).then(init); }
-
-async function openSocks(){
-  const m = document.getElementById('modal');
-  m.classList.add('show');
-  document.getElementById('mContent').innerHTML = document.getElementById('tplSocks').innerHTML;
-  try {
-    const res = await fetch(\`\${API}/socks-get?token=\${T}\`).then(r=>r.json());
-    if(res){
-      document.getElementById('s5Host').value = res.host||'';
-      document.getElementById('s5Port').value = res.port||'';
-      document.getElementById('s5User').value = res.user||'';
-      document.getElementById('s5Pass').value = res.pass||'';
-      document.getElementById('s5En').checked = !!res.enabled;
-    }
-  } catch(e){ toast('读取配置失败'); }
-}
-
-async function testSocksConf() {
-  const btn = document.getElementById('btnTestSocks');
-  const resBox = document.getElementById('s5Res');
-  const conf = {
-    host: document.getElementById('s5Host').value,
-    port: document.getElementById('s5Port').value,
-    user: document.getElementById('s5User').value,
-    pass: document.getElementById('s5Pass').value
-  };
-  
-  if(!conf.host || !conf.port) return toast('请先填写 Host 和 Port');
-  
-  btn.disabled = true; 
-  btn.innerText = 'Testing...';
-  resBox.innerHTML = '';
-
-  try {
-    const r = await fetch(\`\${API}/socks-test?token=\${T}\`, {
-        method: 'POST',
-        body: JSON.stringify(conf)
-    }).then(res => res.json());
-
-    if(r.success) {
-      resBox.innerHTML = \`<span style="color:var(--green)">✅ 连接成功 (延迟: \${r.latency}ms)</span>\`;
-    } else {
-      resBox.innerHTML = \`<span style="color:var(--red)">❌ 连接失败: \${r.msg}</span>\`;
-    }
-  } catch(e) {
-    resBox.innerHTML = \`<span style="color:var(--red)">❌ 请求错误</span>\`;
-  }
-  btn.disabled = false;
-  btn.innerText = '⚡ 测试连通性';
-}
-
-async function saveSocks(){
-  const data = {
-    host: document.getElementById('s5Host').value,
-    port: document.getElementById('s5Port').value,
-    user: document.getElementById('s5User').value,
-    pass: document.getElementById('s5Pass').value,
-    enabled: document.getElementById('s5En').checked
-  };
-  await fetch(\`\${API}/socks-set?token=\${T}\`, {method:'POST', body:JSON.stringify(data)});
-  closeModal(); toast('配置已保存'); init();
-}
 
 function closeModal(){ document.getElementById('modal').classList.remove('show'); }
 function showModal(t, b, isCustomFooter = false){
@@ -746,6 +741,281 @@ function showModal(t, b, isCustomFooter = false){
   document.getElementById('mContent').innerHTML=\`<h3>\${t}</h3>\${b}\${footer}\`;
   m.classList.add('show');
 }
+
+// ==========================================
+// SOCKS5 管理相关逻辑
+// ==========================================
+async function openSocks(){
+  const m = document.getElementById('modal');
+  m.classList.add('show');
+  document.getElementById('mContent').innerHTML = document.getElementById('tplSocks').innerHTML;
+  
+  try {
+    const res = await fetch(\`\${API}/socks-get?token=\${T}\`).then(r=>r.json());
+    socksData = { list: [], ...res }; 
+    renderSocksUI();
+  } catch(e){ toast('读取 SOCKS 配置失败'); }
+}
+
+function renderSocksUI() {
+  document.getElementById('s5En').checked = !!socksData.enabled;
+  
+  const activeStrEl = document.getElementById('s5ActiveStr');
+  const activeTagEl = document.getElementById('s5ActiveTag');
+  if(socksData.host) {
+     activeStrEl.innerText = \`\${socksData.host}:\${socksData.port}\`;
+     if(socksData.tag) { activeTagEl.style.display='inline-flex'; activeTagEl.innerText = socksData.tag; }
+     else { activeTagEl.style.display='none'; }
+  } else {
+     activeStrEl.innerText = '未配置';
+     activeTagEl.style.display='none';
+  }
+
+  const listArea = document.getElementById('s5ListArea');
+  document.getElementById('s5Count').innerText = socksData.list ? socksData.list.length : 0;
+  
+  if(!socksData.list || socksData.list.length === 0) {
+      listArea.innerHTML = '<div style="text-align:center;color:var(--sec);padding:20px;">暂无保存的 SOCKS5 节点</div>';
+      return;
+  }
+
+  listArea.innerHTML = socksData.list.map((item, idx) => {
+     const isActive = (item.host === socksData.host && parseInt(item.port) === parseInt(socksData.port));
+     const latColor = (item.lat > 0) ? 'color:var(--green)' : (item.lat === -1 ? 'color:var(--red)' : '');
+     const latText = (item.lat > 0) ? \`\${item.lat}ms\` : (item.lat === -1 ? 'Timeout' : '');
+
+     return \`<div class="s5-item \${isActive?'active':''}">
+        <div class="s5-info">
+            <div class="s5-host">\${item.host}:\${item.port}</div>
+            <div class="s5-tag">
+               \${item.tag || '无备注'} 
+               \${item.user ? '<span style="border:1px solid var(--brd);padding:0 2px;border-radius:3px;">Auth</span>' : ''}
+               <span style="font-weight:bold;margin-left:5px;\${latColor}" id="s5lat-\${idx}">\${latText}</span>
+            </div>
+        </div>
+        <div class="s5-actions">
+            <button class="btn o btn-sm" onclick="testSocksItem(\${idx})">测速</button>
+            <button class="btn p btn-sm" \${isActive?'disabled':''} onclick="applySocksItem(\${idx})">\${isActive?'当前':'应用'}</button>
+            <button class="btn r btn-sm" onclick="delSocksItem(\${idx})">×</button>
+        </div>
+     </div>\`;
+  }).join('');
+}
+
+function parseSocksImport(text) {
+    const lines = text.split(/[\\n;]+/).map(l => l.trim()).filter(l => l);
+    const results = [];
+    for (let line of lines) {
+        let tag = '';
+        if (line.includes('#')) {
+            const parts = line.split('#');
+            line = parts[0].trim();
+            tag = parts[1].trim();
+        }
+        let host, port, user = '', pass = '';
+        if (line.startsWith('socks5://')) {
+            const content = line.substring(9);
+            if (content.includes('@')) {
+                const [auth, addr] = content.split('@');
+                const [u, p] = auth.split(':');
+                user = u; pass = p;
+                const [h, po] = addr.split(':');
+                host = h; port = po;
+            } else {
+                const [h, po] = content.split(':');
+                host = h; port = po;
+            }
+        }
+        else if (line.includes('@')) {
+             const [auth, addr] = line.split('@');
+             const [u, p] = auth.split(':');
+             user = u; pass = p;
+             const [h, po] = addr.split(':');
+             host = h; port = po;
+        }
+        else if (line.split(':').length === 4) {
+            const parts = line.split(':');
+            host = parts[0]; port = parts[1]; user = parts[2]; pass = parts[3];
+        }
+        else if (line.split(':').length === 2) {
+             const parts = line.split(':');
+             host = parts[0]; port = parts[1];
+        }
+        if (host && port) {
+            results.push({ host, port: parseInt(port), user: user || '', pass: pass || '', tag: tag || host, lat: 0 });
+        }
+    }
+    return results;
+}
+
+function importSocksNodes() {
+    const txt = document.getElementById('s5Import').value;
+    const news = parseSocksImport(txt);
+    if(news.length === 0) return toast('未识别到有效节点');
+    if(!socksData.list) socksData.list = [];
+    const exists = new Set(socksData.list.map(i => i.host + ':' + i.port));
+    let count = 0;
+    news.forEach(n => {
+        if(!exists.has(n.host + ':' + n.port)) {
+            socksData.list.push(n);
+            count++;
+        }
+    });
+    document.getElementById('s5Import').value = '';
+    saveSocksData(false);
+    renderSocksUI();
+    toast(\`成功导入 \${count} 个节点\`);
+}
+
+function exportSocksNodes() {
+    if(!socksData.list || !socksData.list.length) return toast('列表为空');
+    
+    // 生成导出文本
+    const text = socksData.list.map(n => {
+        let auth = (n.user && n.pass) ? \`\${n.user}:\${n.pass}@\` : '';
+        let tag = n.tag ? \`#\${n.tag}\` : '';
+        return \`socks5://\${auth}\${n.host}:\${n.port}\${tag}\`;
+    }).join('\\n');
+    
+    showModal('导出 SOCKS5 节点', \`
+        <textarea id="s5ExpArea" style="width:100%;height:300px;font-size:0.8rem;background:var(--bg);font-family:monospace;">\${text}</textarea>
+        <div style="display:flex;gap:10px;justify-content:flex-end;margin-top:10px;">
+            <button class="btn g" onclick="copy(document.getElementById('s5ExpArea').value)">📋 复制</button>
+            <button class="btn s" onclick="closeModal()">关闭</button>
+        </div>
+    \`, true);
+}
+
+// 批量测速
+async function testAllSocks() {
+    if(!socksData.list || !socksData.list.length) return;
+    const btn = document.getElementById('btnTestAll');
+    btn.disabled = true; btn.innerText = '测速中...';
+    
+    const pool = [...socksData.list.map((item, idx) => ({item, idx}))];
+    const worker = async () => {
+        while(pool.length) {
+            const {item, idx} = pool.shift();
+            const span = document.getElementById('s5lat-'+idx);
+            if(span) { span.innerText = '...'; span.className = 'spin'; }
+            
+            try {
+                const r = await fetch(\`\${API}/socks-test?token=\${T}\`, {
+                    method: 'POST', body: JSON.stringify(item)
+                }).then(res => res.json());
+                
+                socksData.list[idx].lat = r.success ? r.latency : -1;
+                if(span) {
+                    span.className = '';
+                    if(r.success) {
+                        span.innerText = r.latency + 'ms';
+                        span.style.color = 'var(--green)';
+                    } else {
+                        span.innerText = 'Fail';
+                        span.style.color = 'var(--red)';
+                    }
+                }
+            } catch(e) {}
+        }
+    };
+    
+    await Promise.all([worker(), worker(), worker()]);
+    btn.disabled = false; btn.innerText = '⚡ 测速';
+    saveSocksData(false);
+    toast('全量测速完成');
+}
+
+function sortSocks() {
+    if(!socksData.list || !socksData.list.length) return;
+    socksData.list.sort((a, b) => {
+        const getW = (l) => (l > 0 ? l : (l === -1 ? 999999 : 99999)); 
+        return getW(a.lat) - getW(b.lat);
+    });
+    renderSocksUI();
+    saveSocksData(false);
+    toast('已按延迟排序');
+}
+
+function cleanInvalidSocks() {
+    if(!socksData.list) return;
+    const before = socksData.list.length;
+    socksData.list = socksData.list.filter(n => n.lat !== -1);
+    const after = socksData.list.length;
+    if(before === after) return toast('没有无效节点');
+    
+    saveSocksData(false);
+    renderSocksUI();
+    toast(\`已清理 \${before - after} 个无效节点\`);
+}
+
+async function testSocksItem(idx) {
+    const item = socksData.list[idx];
+    const span = document.getElementById('s5lat-'+idx);
+    span.innerText = '...'; span.className = 'spin'; span.style.color = 'var(--sec)';
+    
+    try {
+        const r = await fetch(\`\${API}/socks-test?token=\${T}\`, {
+            method: 'POST', body: JSON.stringify(item)
+        }).then(res => res.json());
+        
+        span.className = '';
+        if(r.success) {
+            socksData.list[idx].lat = r.latency;
+            span.innerText = r.latency + 'ms';
+            span.style.color = 'var(--green)';
+        } else {
+            socksData.list[idx].lat = -1;
+            span.innerText = 'Fail';
+            span.style.color = 'var(--red)';
+        }
+        saveSocksData(false);
+    } catch(e) {
+        span.className = ''; span.innerText = 'Err';
+    }
+}
+
+function applySocksItem(idx) {
+    const item = socksData.list[idx];
+    socksData.host = item.host;
+    socksData.port = item.port;
+    socksData.user = item.user;
+    socksData.pass = item.pass;
+    socksData.tag = item.tag;
+    socksData.enabled = true;
+    saveSocksData(true);
+}
+
+function delSocksItem(idx) {
+    if(!confirm('确定删除此 SOCKS5 节点?')) return;
+    socksData.list.splice(idx, 1);
+    saveSocksData(false);
+    renderSocksUI();
+}
+
+function clearSocksList() {
+    if(!confirm('确定清空列表?')) return;
+    socksData.list = [];
+    saveSocksData(false);
+    renderSocksUI();
+}
+
+function toggleSocksEn() {
+    socksData.enabled = document.getElementById('s5En').checked;
+    saveSocksData(true);
+}
+
+async function saveSocksData(refreshInit = false) {
+    await fetch(\`\${API}/socks-set?token=\${T}\`, {
+        method: 'POST',
+        body: JSON.stringify(socksData)
+    });
+    if(refreshInit) {
+        init(); 
+        renderSocksUI();
+        toast('配置已修改');
+    }
+}
+
 init();
 </script>
 </body>
