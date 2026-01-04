@@ -3,7 +3,7 @@ const WS_READY_STATE_CLOSING = 2;
 
 // 1. SOCKS5 配置 (优先使用)
 // 格式: 'IP:端口' 或 '账号:密码@IP:端口'
-const SOCKS5_PROXY = 'vcUR22zCY4:lTkFTo6sqW@158.101.157.6:39876'; 
+const SOCKS5_PROXY = 'vcUR22zCY4:lTkFTo6sqW@:39876'; 
 
 // 2. Fallback 列表 (SOCKS5 未启用或失败时使用)
 // 支持格式: 
