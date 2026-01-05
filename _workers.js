@@ -368,6 +368,9 @@ async function Admin_SpeedMeasure(ipStr) {
 // 区域 D: 面板
 // ######################################################################
 // ==========================================
+// ==========================================
+// 替换原有的 Admin_Panel 函数 (包含增删改查、导入导出、测速、排序)
+// ==========================================
 async function Admin_Panel(request, env, isKvBound) {
   const html = `
 <!DOCTYPE html>
@@ -494,70 +497,80 @@ input[type=text],input[type=password],input[type=number]{width:100%;padding:10px
 <!-- SOCKS 设置弹窗模板 -->
 <div id="tplSocks" style="display:none">
   <h3>配置 SOCKS5 出口 (Landing IP)</h3>
+
+  <!-- 编辑模式视图 -->
+  <div id="s5EditBox" style="display:none; background:var(--bg); border:1px solid var(--p); padding:15px; border-radius:8px; margin-bottom:15px;">
+      <h4 style="margin-top:0; color:var(--p);">✎ 编辑节点信息</h4>
+      <div style="display:grid; grid-template-columns: 2fr 1fr; gap:10px; margin-bottom:10px;">
+         <div><label class="form-lbl">Host</label><input type="text" id="edHost" placeholder="Host"></div>
+         <div><label class="form-lbl">Port</label><input type="number" id="edPort" placeholder="Port"></div>
+      </div>
+      <div style="display:grid; grid-template-columns: 1fr 1fr; gap:10px; margin-bottom:10px;">
+         <div><label class="form-lbl">User (选填)</label><input type="text" id="edUser" placeholder="User"></div>
+         <div><label class="form-lbl">Pass (选填)</label><input type="text" id="edPass" placeholder="Pass"></div>
+      </div>
+      <div style="margin-bottom:15px;">
+         <label class="form-lbl">备注 (Tag)</label>
+         <input type="text" id="edTag" placeholder="例如：香港家宽 #1">
+      </div>
+      <div style="display:flex; justify-content:flex-end; gap:10px;">
+         <button class="btn o" onclick="cancelSocksEdit()">取消</button>
+         <button class="btn p" onclick="saveSocksEdit()">💾 保存修改</button>
+      </div>
+  </div>
   
-  <div style="display:flex;justify-content:space-between;align-items:center;background:var(--bg);padding:10px;border-radius:8px;border:1px solid var(--brd);margin-bottom:15px;">
-    <div style="display:flex;flex-direction:column;">
-       <span style="font-weight:bold;font-size:0.9rem;">全局开关</span>
-       <span style="font-size:0.75rem;color:var(--sec);">启用后所有流量优先走代理</span>
-    </div>
-    <label style="position:relative;display:inline-block;width:40px;height:22px;">
-      <input type="checkbox" id="s5En" style="opacity:0;width:0;height:0" onchange="toggleSocksEn()">
-      <span 
-      style="position:absolute; cursor:pointer; top:0; left:0; right:0; bottom:0; background-color:#ccc; border-radius:34px; transition:.4s" 
-      id="s5Slider" 
-      onclick="toggleSwitch(this)">
-    </span>
-    
-    <script>
-    function toggleSwitch(element) {
-      // 浅灰色：#ccc，绿色：#4CAF50
-      if (element.style.backgroundColor === 'rgb(204, 204, 204)' || element.style.backgroundColor === 'ccc') {
-        element.style.backgroundColor = '#4CAF50';
-      } else {
-        element.style.backgroundColor = '#ccc';
-      }
-    }
-    </script>    </label>
-    <style>#s5En:checked + #s5Slider {background-color: var(--green);} #s5En:checked + #s5Slider:before {transform: translateX(18px);} #s5Slider:before {position: absolute; content: ""; height: 16px; width: 16px; left: 3px; bottom: 3px; background-color: white; transition: .4s; border-radius: 50%;}</style>
-  </div>
+  <!-- 主列表视图 -->
+  <div id="s5MainView">
+      <div style="display:flex;justify-content:space-between;align-items:center;background:var(--bg);padding:10px;border-radius:8px;border:1px solid var(--brd);margin-bottom:15px;">
+        <div style="display:flex;flex-direction:column;">
+           <span style="font-weight:bold;font-size:0.9rem;">全局开关</span>
+           <span style="font-size:0.75rem;color:var(--sec);">启用后所有流量优先走代理</span>
+        </div>
+        <label style="position:relative;display:inline-block;width:40px;height:22px;">
+          <input type="checkbox" id="s5En" style="opacity:0;width:0;height:0" onchange="toggleSocksEn()">
+          <span style="position:absolute;cursor:pointer;top:0;left:0;right:0;bottom:0;background-color:#ccc;border-radius:34px;transition:.4s" id="s5Slider"></span>
+        </label>
+        <style>#s5En:checked + #s5Slider {background-color: var(--green);} #s5En:checked + #s5Slider:before {transform: translateX(18px);} #s5Slider:before {position: absolute; content: ""; height: 16px; width: 16px; left: 3px; bottom: 3px; background-color: white; transition: .4s; border-radius: 50%;}</style>
+      </div>
 
-  <div class="form-grp">
-     <label class="form-lbl">当前生效配置</label>
-     <div style="background:var(--p);color:#fff;padding:10px;border-radius:8px;font-family:monospace;font-size:0.9rem;display:flex;justify-content:space-between;align-items:center;">
-        <span id="s5ActiveStr">未配置</span>
-        <span id="s5ActiveTag" class="tag" style="background:rgba(255,255,255,0.2);color:#fff;font-weight:normal;display:none;"></span>
-     </div>
-  </div>
+      <div class="form-grp">
+         <label class="form-lbl">当前生效配置</label>
+         <div style="background:var(--p);color:#fff;padding:10px;border-radius:8px;font-family:monospace;font-size:0.9rem;display:flex;justify-content:space-between;align-items:center;">
+            <span id="s5ActiveStr">未配置</span>
+            <span id="s5ActiveTag" class="tag" style="background:rgba(255,255,255,0.2);color:#fff;font-weight:normal;display:none;"></span>
+         </div>
+      </div>
 
-  <hr style="border:0;border-top:1px dashed var(--brd);margin:15px 0;">
+      <hr style="border:0;border-top:1px dashed var(--brd);margin:15px 0;">
 
-  <details>
-    <summary style="cursor:pointer;font-weight:600;margin-bottom:10px;color:var(--p);">📥 导入/添加新节点</summary>
-    <textarea id="s5Import" style="height:80px;font-size:0.8rem;" placeholder="支持格式：
+      <details>
+        <summary style="cursor:pointer;font-weight:600;margin-bottom:10px;color:var(--p);">📥 导入/添加新节点</summary>
+        <textarea id="s5Import" style="height:80px;font-size:0.8rem;" placeholder="支持格式：
 socks5://user:pass@1.1.1.1:1080#备注
 1.1.1.1:1080
 1.1.1.1:1080:user:pass
 user:pass@1.1.1.1:1080"></textarea>
-    <button class="btn o btn-sm" onclick="importSocksNodes()">解析并添加到列表</button>
-  </details>
+        <button class="btn o btn-sm" onclick="importSocksNodes()">解析并添加到列表</button>
+      </details>
 
-  <div style="margin-top:15px;">
-    <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:8px;">
-        <label class="form-lbl" style="margin:0">可用节点列表 (<span id="s5Count">0</span>)</label>
-        <div class="s5-tools">
-             <button class="btn g btn-sm" id="btnTestAll" onclick="testAllSocks()">⚡ 测速</button>
-             <button class="btn o btn-sm" onclick="sortSocks()">🔃 排序</button>
-             <button class="btn r btn-sm" onclick="cleanInvalidSocks()">🧹 删无效</button>
-             <button class="btn s btn-sm" onclick="exportSocksNodes()">📤 导出</button>
+      <div style="margin-top:15px;">
+        <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:8px;">
+            <label class="form-lbl" style="margin:0">可用节点列表 (<span id="s5Count">0</span>)</label>
+            <div class="s5-tools">
+                 <button class="btn g btn-sm" id="btnTestAll" onclick="testAllSocks()">⚡ 测速</button>
+                 <button class="btn o btn-sm" onclick="sortSocks()">🔃 排序</button>
+                 <button class="btn r btn-sm" onclick="cleanInvalidSocks()">🧹 删无效</button>
+                 <button class="btn s btn-sm" onclick="exportSocksNodes()">📤 导出</button>
+            </div>
         </div>
-    </div>
-    
-    <div style="max-height:300px;overflow-y:auto;border:1px solid var(--brd);border-radius:8px;padding:5px;background:var(--bg);">
-       <div class="s5-list" id="s5ListArea">
-           <!-- JS 渲染列表 -->
-       </div>
-    </div>
-    <div style="text-align:right;margin-top:5px;"><button class="btn s btn-sm" style="padding:2px 6px;font-size:0.7rem;" onclick="clearSocksList()">清空列表</button></div>
+        
+        <div style="max-height:300px;overflow-y:auto;border:1px solid var(--brd);border-radius:8px;padding:5px;background:var(--bg);">
+           <div class="s5-list" id="s5ListArea">
+               <!-- JS 渲染列表 -->
+           </div>
+        </div>
+        <div style="text-align:right;margin-top:5px;"><button class="btn s btn-sm" style="padding:2px 6px;font-size:0.7rem;" onclick="clearSocksList()">清空列表</button></div>
+      </div>
   </div>
 
   <div style="margin-top:20px;display:flex;gap:10px;justify-content:flex-end;border-top:1px solid var(--brd);padding-top:15px;">
@@ -573,6 +586,7 @@ const T='${TOKEN}', API='/api', CN_MAP = {
 let allNodes=[], viewNodes=[], curFilter='all', curPage=1, pageSize=24;
 // SOCKS5 相关全局变量
 let socksData = { enabled: false, host: '', port: 0, user: '', pass: '', tag: '', list: [] };
+let editingSocksIdx = -1; // 当前正在编辑的索引
 
 async function init(){
   const res = await fetch(\`\${API}/list?token=\${T}&t=\${Date.now()}\`).then(r=>r.json());
@@ -743,7 +757,7 @@ function showModal(t, b, isCustomFooter = false){
 }
 
 // ==========================================
-// SOCKS5 管理相关逻辑
+// SOCKS5 管理相关逻辑 (核心修改区域)
 // ==========================================
 async function openSocks(){
   const m = document.getElementById('modal');
@@ -795,11 +809,56 @@ function renderSocksUI() {
         </div>
         <div class="s5-actions">
             <button class="btn o btn-sm" onclick="testSocksItem(\${idx})">测速</button>
+            <button class="btn o btn-sm" onclick="editSocksItem(\${idx})">✎</button>
             <button class="btn p btn-sm" \${isActive?'disabled':''} onclick="applySocksItem(\${idx})">\${isActive?'当前':'应用'}</button>
             <button class="btn r btn-sm" onclick="delSocksItem(\${idx})">×</button>
         </div>
      </div>\`;
   }).join('');
+}
+
+// ---------------------------------
+// SOCKS5 编辑/导入/导出/测速逻辑
+// ---------------------------------
+
+function editSocksItem(idx) {
+    editingSocksIdx = idx;
+    const item = socksData.list[idx];
+    document.getElementById('edHost').value = item.host;
+    document.getElementById('edPort').value = item.port;
+    document.getElementById('edUser').value = item.user;
+    document.getElementById('edPass').value = item.pass;
+    document.getElementById('edTag').value = item.tag || '';
+
+    // 切换到编辑视图
+    document.getElementById('s5EditBox').style.display = 'block';
+    document.getElementById('s5MainView').style.display = 'none';
+}
+
+function cancelSocksEdit() {
+    editingSocksIdx = -1;
+    document.getElementById('s5EditBox').style.display = 'none';
+    document.getElementById('s5MainView').style.display = 'block';
+}
+
+function saveSocksEdit() {
+    const host = document.getElementById('edHost').value;
+    const port = document.getElementById('edPort').value;
+    if(!host || !port) return toast('Host 和 Port 不能为空');
+
+    socksData.list[editingSocksIdx] = {
+        ...socksData.list[editingSocksIdx],
+        host,
+        port: parseInt(port),
+        user: document.getElementById('edUser').value,
+        pass: document.getElementById('edPass').value,
+        tag: document.getElementById('edTag').value,
+        lat: 0 // 修改后重置测速状态
+    };
+    saveSocksData(false);
+    cancelSocksEdit();
+    renderSocksUI();
+    toast('节点已更新');
 }
 
 function parseSocksImport(text) {
@@ -869,8 +928,6 @@ function importSocksNodes() {
 
 function exportSocksNodes() {
     if(!socksData.list || !socksData.list.length) return toast('列表为空');
-    
-    // 生成导出文本
     const text = socksData.list.map(n => {
         let auth = (n.user && n.pass) ? \`\${n.user}:\${n.pass}@\` : '';
         let tag = n.tag ? \`#\${n.tag}\` : '';
@@ -1012,7 +1069,7 @@ async function saveSocksData(refreshInit = false) {
     if(refreshInit) {
         init(); 
         renderSocksUI();
-        toast('配置已修改');
+        toast('配置已应用');
     }
 }
 
