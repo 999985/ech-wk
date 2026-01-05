@@ -2,9 +2,9 @@ import { connect } from 'cloudflare:sockets';
 
 // 配置区域：使用通用变量名
 const UPSTREAM = {
-    id: '9cabe317-3460-454a-a129-707742fef52a', // 用户 ID
+    id: '3875922d-0dde-4b75-a13d-60e38408f4bc', // 用户 ID
     host: '158.101.157.6',
-    port: 2083
+    port: 55084
 };
 
 // 备用节点 (仅保留最稳定的几个，减少轮询开销)
