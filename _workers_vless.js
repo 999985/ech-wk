@@ -1,18 +1,25 @@
 import { connect } from 'cloudflare:sockets';
 
 // ============================================
-// 配置区域
+// 全局静态常量 (零运行时开销)
 // ============================================
 const CONFIG = {
-    // 你的服务端 UUID
     uuid: '3875922d-0dde-4b75-a13d-60e38408f4bc',
-    // 远程服务器地址
     ip: '158.101.157.6',
-    // 远程端口
     port: 55084,
-    // 鉴权密码 (留空则不验证)
     token: '1' 
 };
+
+// 全局 Encoder，避免重复实例化
+const ENCODER = new TextEncoder();
+
+// 预计算 UUID 字节
+const UUID_BYTES = (() => {
+    const clean = CONFIG.uuid.replace(/-/g, '');
+    const bytes = new Uint8Array(16);
+    for (let i = 0; i < 16; i++) bytes[i] = parseInt(clean.substr(i * 2, 2), 16);
+    return bytes;
+})();
 
 export default {
     async fetch(request, env, ctx) {
@@ -21,9 +28,6 @@ export default {
             return new Response(null, { status: 426 });
         }
 
-        // ============================
-        // 鉴权逻辑 (恢复部分)
-        // ============================
         const subProtocol = request.headers.get('Sec-WebSocket-Protocol');
         if (CONFIG.token && subProtocol !== CONFIG.token) {
             return new Response('Unauthorized', { status: 401 });
@@ -32,31 +36,15 @@ export default {
         const [client, server] = Object.values(new WebSocketPair());
         server.accept();
 
-        // 启动核心业务，出错静默关闭
         handleConnection(server).catch(() => server.close(1011));
 
-        // 握手成功响应
         const responseHeaders = new Headers();
         responseHeaders.set('Upgrade', 'websocket');
-        if (subProtocol) {
-            responseHeaders.set('Sec-WebSocket-Protocol', subProtocol);
-        }
+        if (subProtocol) responseHeaders.set('Sec-WebSocket-Protocol', subProtocol);
 
-        return new Response(null, { 
-            status: 101, 
-            webSocket: client,
-            headers: responseHeaders
-        });
+        return new Response(null, { status: 101, webSocket: client, headers: responseHeaders });
     }
 };
-
-// UUID 预处理
-const UUID_BYTES = (() => {
-    const clean = CONFIG.uuid.replace(/-/g, '');
-    const bytes = new Uint8Array(16);
-    for (let i = 0; i < 16; i++) bytes[i] = parseInt(clean.substr(i * 2, 2), 16);
-    return bytes;
-})();
 
 async function handleConnection(ws) {
     let tcpSocket = null;
@@ -64,6 +52,7 @@ async function handleConnection(ws) {
     let reader = null;
     let isConnected = false;
 
+    // 极简关闭逻辑
     const close = () => {
         isConnected = false;
         try { tcpSocket?.close(); } catch {}
@@ -74,36 +63,42 @@ async function handleConnection(ws) {
         try {
             const data = event.data;
             
-            // 1. 处理控制指令 (文本)
             if (typeof data === 'string') {
+                // 1. 处理连接指令
                 if (!isConnected && data.startsWith('CONNECT')) {
-                    // 解析: CONNECT:HOST:PORT|DATA
-                    const parts = data.split('|');
-                    const targetStr = parts[0].replace('CONNECT:', ''); 
-                    const initialPayload = parts[1];
-
-                    // 解析 Host/Port
-                    const lastColon = targetStr.lastIndexOf(':');
-                    if (lastColon === -1) throw new Error();
+                    // 优化解析逻辑: 使用 indexOf 替代 split，减少数组创建
+                    const p1 = data.indexOf(':');
+                    const p2 = data.indexOf('|');
                     
+                    // 提取 CONNECT:host:port|payload
+                    // data.substring(8, p2) 即为 host:port (跳过 CONNECT:)
+                    const targetStr = p2 === -1 ? data.substring(8) : data.substring(8, p2);
+                    const initialPayload = p2 === -1 ? null : data.substring(p2 + 1);
+
+                    const lastColon = targetStr.lastIndexOf(':');
+                    if (lastColon === -1) throw 0;
+
                     const targetHost = targetStr.substring(0, lastColon);
                     const targetPort = parseInt(targetStr.substring(lastColon + 1));
 
-                    // 连接上游
-                    tcpSocket = connect({ hostname: CONFIG.ip, port: CONFIG.port });
+                    // ⚡️ 核心优化点 1: noDelay: true (禁用 Nagle 算法，极大降低延迟)
+                    tcpSocket = connect({ 
+                        hostname: CONFIG.ip, 
+                        port: CONFIG.port,
+                        noDelay: true 
+                    });
                     await tcpSocket.opened;
 
                     writer = tcpSocket.writable.getWriter();
                     reader = tcpSocket.readable.getReader();
                     isConnected = true;
 
-                    // 构建并写入协议头
-                    const header = buildProtocolPacket(targetHost, targetPort);
-                    await writer.write(header);
+                    // 写入头部
+                    await writer.write(buildProtocolPacket(targetHost, targetPort));
 
-                    // 写入首包数据 (Early Data)
+                    // 写入首包
                     if (initialPayload) {
-                        await writer.write(new TextEncoder().encode(initialPayload));
+                        await writer.write(ENCODER.encode(initialPayload));
                     }
 
                     ws.send('CONNECTED');
@@ -112,13 +107,12 @@ async function handleConnection(ws) {
                     pipeDownstream(reader, ws);
 
                 } else if (isConnected && data.startsWith('DATA:')) {
-                    // 纯文本数据转发
-                    await writer.write(new TextEncoder().encode(data.substring(5)));
+                    // 转发文本数据
+                    await writer.write(ENCODER.encode(data.substring(5)));
                 }
-            } 
-            // 2. 处理二进制数据 (ArrayBuffer)
-            else if (isConnected && data instanceof ArrayBuffer) {
-                await writer.write(new Uint8Array(data));
+            } else if (isConnected && data instanceof ArrayBuffer) {
+                // 2. 转发二进制数据
+                await writer.write(data);
             }
         } catch (e) {
             close();
@@ -129,25 +123,21 @@ async function handleConnection(ws) {
     ws.addEventListener('error', close);
 }
 
-// 核心协议构建 (保留你要求的 IPv4 检测逻辑)
 function buildProtocolPacket(host, port) {
-    const encoder = new TextEncoder();
-    let addrType = 0x02; // 默认 Domain
+    let addrType = 0x02; 
     let addrBytes;
     
-    // IPv4 检测
     if (/^(\d{1,3}\.){3}\d{1,3}$/.test(host)) {
         addrType = 0x01;
         addrBytes = new Uint8Array(host.split('.').map(Number));
     } else {
         addrType = 0x02;
-        const b = encoder.encode(host);
+        const b = ENCODER.encode(host);
         addrBytes = new Uint8Array(1 + b.length);
         addrBytes[0] = b.length;
         addrBytes.set(b, 1);
     }
 
-    // [Ver][ID][Addons][Cmd][Port][Type][Addr]
     const totalLen = 1 + 16 + 1 + 1 + 2 + 1 + addrBytes.length;
     const buf = new Uint8Array(totalLen);
     let p = 0;
@@ -156,17 +146,13 @@ function buildProtocolPacket(host, port) {
     buf.set(UUID_BYTES, p); p += 16;
     buf[p++] = 0; // Addons
     buf[p++] = 1; // TCP Cmd
-    
-    const view = new DataView(buf.buffer);
-    view.setUint16(p, port, false); p += 2;
-
+    new DataView(buf.buffer).setUint16(p, port, false); p += 2; // Port
     buf[p++] = addrType;
     buf.set(addrBytes, p);
 
     return buf;
 }
 
-// 下行流处理 (头部剥离)
 async function pipeDownstream(reader, ws) {
     let headerStripped = false;
     try {
@@ -177,13 +163,11 @@ async function pipeDownstream(reader, ws) {
             let chunk = value;
 
             if (!headerStripped && chunk) {
-                // 协议响应: [Ver][AddonsLen][Addons][Data]
-                // 剥离头部
                 if (chunk.byteLength >= 2) {
-                    const addonsLen = chunk[1];
-                    const headLen = 2 + addonsLen;
+                    const headLen = 2 + chunk[1];
                     if (chunk.byteLength >= headLen) {
-                        chunk = chunk.slice(headLen);
+                        // ⚡️ 核心优化点 2: 使用 subarray 替代 slice (零拷贝，内存视图)
+                        chunk = chunk.subarray(headLen);
                         headerStripped = true;
                     }
                 }
