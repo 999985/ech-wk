@@ -6,7 +6,7 @@ ECHWorkers 是一个高性能的 WebSocket 代理系统，专为极致速度和�
 
 - **0-RTT 建连**: 客户端内置连接池 (Connection Pool) 和 Worker 端的 TCP_NODELAY 优化，实现毫秒级响应。
 - **抗封锁 (Anti-Censorship)**: 支持 ECH (Encrypted Client Hello) 技术，有效防御 SNI 阻断。
-- **自定义二进制协议**: Worker 端采用类似 VLESS 的轻量级二进制协议直连后端，消除了 SOCKS5 的握手延迟，CPU 占用极低。
+- **自定义二进制协议**: Worker 端采用类似 VLESS 的轻量级二进制协议直连后端，CPU 占用极低。
 - **智能优选**: Python GUI 客户端内置智能选路算法，自动寻找最快的 Cloudflare 入口 IP。
 - **回国分流**: 自动识别中国 IP，国内流量直连，节省带宽。
 
