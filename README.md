@@ -54,7 +54,7 @@ go build -ldflags "-s -w" -o ech-workers.exe main.go
 
 ```bash
 pip install pyinstaller PyQt5
-pyinstaller --noconfirm --onefile --windowed --icon=icon.ico --name "ECHClient" --add-data "config.json;." main.py
+pyinstaller -F -w -i "icon.ico" --add-data "icon.ico;." --name "ECH Client" main.py
 ```
 
 ## ⚠️ 注意事项
