@@ -7,7 +7,7 @@ const WS_READY_STATE_CLOSING = 2;
 // - '1.2.3.4:8443'  (强制连接到 8443)
 const CF_FALLBACK_IPS = [
     'sg.881288.xyz:443',
-    'tw.881288.xyz:8443',
+    'tw.881288.xyz:443',
     'jp.881288.xyz:443',
     'sjc.o00o.ooo'
 ];
