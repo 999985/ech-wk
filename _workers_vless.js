@@ -23,6 +23,11 @@ export default {
       return new Response('Worker Active', { status: 200 });
     }
 
+    const protocol = request.headers.get('Sec-WebSocket-Protocol');
+    if (protocol !== CONFIG.accessCode) {
+      return new Response('Unauthorized: Invalid Access Code', { status: 401 });
+    }
+
     const webSocketPair = new WebSocketPair();
     const [client, server] = Object.values(webSocketPair);
 
@@ -38,6 +43,10 @@ export default {
     return new Response(null, {
       status: 101,
       webSocket: client,
+      // 必须把协议头返回给客户端，否则标准 WS 客户端会报错
+      headers: {
+        'Sec-WebSocket-Protocol': protocol,
+      }
     });
   },
 };
