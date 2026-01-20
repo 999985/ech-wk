@@ -1,12 +1,11 @@
 import { connect } from 'cloudflare:sockets';
 
 const CONFIG = {
-  identity: '3875922d-0dde-4b75-a13d-60e38408f4bc', // 访问标识
-  nodeIp: '158.101.157.6',    // 后端节点 IP
-  nodePort: 55084,             // 后端节点端口
+  identity: '1cb3316b-bddd-42dc-b60d-ecbd24ba216b', // 访问标识
+  nodeIp: '132.145.125.171',    // 后端节点 IP
+  nodePort: 44771,             // 后端节点端口
   accessCode: '1'              // 连接暗号
 };
-
 
 const ENCODER = new TextEncoder();
 const DECODER = new TextDecoder();
@@ -140,54 +139,66 @@ async function streamDown(reader, ws, isUDP) {
       if (done) break;
       if (!value) continue;
 
-      // Append new data
+      // === 优化点：TCP 模式下，握手完成后直接转发，零拷贝 ===
+      if (headerParsed && !isUDP) {
+        ws.send(value);
+        continue;
+      }
+      // ==================================================
+
+      // 仅在握手阶段或 UDP 模式下进行拼接
       const newBuffer = new Uint8Array(buffer.length + value.length);
       newBuffer.set(buffer);
       newBuffer.set(value, buffer.length);
       buffer = newBuffer;
 
-      // 1. Process VLESS Response Header
+      // 1. 处理 VLESS 响应头 (握手回包)
       if (!headerParsed) {
+        // VLESS 响应头结构: [Version(1)][AddonsLen(1)][Addons(N)]
         if (buffer.length >= 2) {
           const addOnsLen = buffer[1];
           const headerLen = 2 + addOnsLen;
           if (buffer.length >= headerLen) {
-            buffer = buffer.slice(headerLen);
+            // 切掉头部，只保留 Payload
+            const payload = buffer.slice(headerLen);
             headerParsed = true;
+            
+            // 如果是 TCP，剩余的 payload 直接发走，清空 buffer
+            if (!isUDP) {
+              if (payload.length > 0) {
+                ws.send(payload);
+              }
+              buffer = new Uint8Array(0); // 释放内存
+            } else {
+              // UDP 需要保留 buffer 继续处理分包
+              buffer = payload;
+            }
           } else {
-            continue; // Wait for more data
+            continue; // 数据不够，继续读
           }
         } else {
-          continue; // Wait for more data
+          continue; // 数据不够，继续读
         }
       }
 
-      // 2. Process Data
-      if (headerParsed) {
-        if (!isUDP) {
-          // TCP: Forward all
-          if (buffer.length > 0) {
-            ws.send(buffer);
-            buffer = new Uint8Array(0);
-          }
-        } else {
-          // UDP: Parse [Len][Packet]
-          while (buffer.length >= 2) {
-            const len = (buffer[0] << 8) | buffer[1];
-            if (buffer.length >= 2 + len) {
-              const packet = buffer.slice(2, 2 + len);
-              ws.send(packet);
-              buffer = buffer.slice(2 + len);
-            } else {
-              break; // Wait for full packet
-            }
+      // 2. UDP 分包处理 (需要处理粘包/半包)
+      if (headerParsed && isUDP) {
+        while (buffer.length >= 2) {
+          const len = (buffer[0] << 8) | buffer[1];
+          if (buffer.length >= 2 + len) {
+            const packet = buffer.slice(2, 2 + len);
+            ws.send(packet);
+            buffer = buffer.slice(2 + len); // 移除已处理的包
+          } else {
+            break; // 数据不够完整包，等待下一轮
           }
         }
       }
     }
   } catch (e) {
+    // console.log(e);
   } finally {
-    ws.close();
+    cleanup(ws, null); // 确保关闭
   }
 }
 
