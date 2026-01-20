@@ -24,7 +24,7 @@ import (
 	"github.com/gorilla/websocket"
 )
 
-// ======================== 全局参数与缓存 ========================
+// ======================== 全局参数与配置 ========================
 
 var (
 	listenAddr  string
@@ -40,12 +40,10 @@ var (
 	echList      []byte
 	lastECHFetch time.Time
 
-	// DNS 缓存相关
-	dnsCache    = make(map[string][]net.IP)
-	dnsCacheMu  sync.RWMutex
-	dnsCacheTTL = 10 * time.Minute
+	// 连接池：复用 WebSocket 连接
+	connPool = make(chan *websocket.Conn, 20)
 
-	// 内存池：复用 32KB 缓冲区，降低 GC 压力 (高性能核心)
+	// 内存池：复用缓冲区
 	bufPool = sync.Pool{
 		New: func() interface{} {
 			return make([]byte, 32*1024)
@@ -53,20 +51,13 @@ var (
 	}
 
 	// 中国 IP 列表
-	chinaIPRangesMu   sync.RWMutex
-	chinaIPRanges     []ipRange
-	chinaIPV6RangesMu sync.RWMutex
-	chinaIPV6Ranges   []ipRangeV6
+	chinaIPRangesMu sync.RWMutex
+	chinaIPRanges   []ipRange
 )
 
 type ipRange struct {
 	start uint32
 	end   uint32
-}
-
-type ipRangeV6 struct {
-	start [16]byte
-	end   [16]byte
 }
 
 func init() {
@@ -86,11 +77,16 @@ func main() {
 		log.Fatal("必须指定服务端地址 -f\n示例: ./client -f my.worker.dev:443 -token 1")
 	}
 
+	// 初始化资源
 	log.Printf("[启动] 正在初始化 ECH 配置...")
 	if err := prepareECH(); err != nil {
 		log.Printf("[警告] 初始获取 ECH 失败，将在连接时重试: %v", err)
 	}
+
+	// 启动后台任务
 	go startECHAutoRefresh()
+	go maintainConnectionPool()
+
 	if routingMode == "bypass_cn" {
 		log.Printf("[启动] 正在检查/下载中国 IP 列表...")
 		if err := checkAndLoadIPLists(); err != nil {
@@ -103,24 +99,30 @@ func main() {
 	runProxyServer(listenAddr)
 }
 
-// 自动在后台刷新 ECH 配置，防止过期导致连接卡顿
-func startECHAutoRefresh() {
-	// 设置为 55 分钟，略小于 Cloudflare 的密钥轮换周期 (1小时)
-	ticker := time.NewTicker(55 * time.Minute)
-	defer ticker.Stop()
+// ======================== 连接池逻辑 ========================
 
-	for range ticker.C {
-		log.Println("[ECH] 后台正在静默刷新配置...")
-		// 即使失败也没关系，旧的可能还能用，或者由 dial 逻辑触发重试
-		if err := prepareECH(); err != nil {
-			log.Printf("[ECH] 后台刷新失败 (不影响连接): %v", err)
+func maintainConnectionPool() {
+	log.Println("[池化] 连接池预热系统已启动")
+	for {
+		if len(connPool) < cap(connPool) {
+			go func() {
+				wsConn, err := dialWebSocketWithECH(1)
+				if err == nil {
+					select {
+					case connPool <- wsConn:
+					default:
+						wsConn.Close()
+					}
+				}
+			}()
+			time.Sleep(100 * time.Millisecond)
 		} else {
-			log.Println("[ECH] 后台刷新成功，密钥已更新")
+			time.Sleep(1 * time.Second)
 		}
 	}
 }
 
-// ======================== 核心隧道逻辑 (高性能版) ========================
+// ======================== 核心隧道逻辑 (TCP Only) ========================
 
 func handleTunnel(conn net.Conn, target, clientAddr string, mode int, firstFrame string) error {
 	targetHost, _, _ := net.SplitHostPort(target)
@@ -128,60 +130,76 @@ func handleTunnel(conn net.Conn, target, clientAddr string, mode int, firstFrame
 		targetHost = target
 	}
 
-	// 检查分流
+	// 分流检查
 	if shouldBypassProxy(targetHost) {
-		log.Printf("[分流] %s -> %s (直连)", clientAddr, target)
+		log.Printf("[直连] %s -> %s (CN分流)", clientAddr, target)
 		return handleDirectConnection(conn, target, clientAddr, mode, firstFrame)
 	}
 
-	log.Printf("[代理] %s -> %s", clientAddr, target)
-
-	// 自动重连逻辑：尝试 3 次
-	wsConn, err := dialWebSocketWithECH(3)
-	if err != nil {
-		sendErrorResponse(conn, mode)
-		return err
-	}
-	defer wsConn.Close()
-
-	// 优化 TCP 参数
+	// 本地 TCP 调优
 	if tcpConn, ok := conn.(*net.TCPConn); ok {
 		tcpConn.SetNoDelay(true)
 		tcpConn.SetKeepAlive(true)
+		tcpConn.SetReadBuffer(64 * 1024)
+		tcpConn.SetWriteBuffer(64 * 1024)
 	}
 
-	// 1. 发送连接指令 (保持与 Worker 协议一致)
+	var wsConn *websocket.Conn
+	var err error
+
+	// 获取连接
+	select {
+	case wsConn = <-connPool:
+	default:
+		wsConn, err = dialWebSocketWithECH(3)
+		if err != nil {
+			sendErrorResponse(conn, mode)
+			return err
+		}
+	}
+	defer wsConn.Close()
+
+	// 1. 发送 CONNECT 指令 (TCP)
 	connectMsg := fmt.Sprintf("CONNECT:%s|%s", target, firstFrame)
 	if err := wsConn.WriteMessage(websocket.TextMessage, []byte(connectMsg)); err != nil {
-		return err
+		// 写入失败重试一次
+		wsConn.Close()
+		wsConn, err = dialWebSocketWithECH(3)
+		if err != nil {
+			sendErrorResponse(conn, mode)
+			return err
+		}
+		if err := wsConn.WriteMessage(websocket.TextMessage, []byte(connectMsg)); err != nil {
+			return err
+		}
 	}
 
 	// 2. 等待 Worker 回复 CONNECTED
+	wsConn.SetReadDeadline(time.Now().Add(5 * time.Second))
 	_, msg, err := wsConn.ReadMessage()
+	wsConn.SetReadDeadline(time.Time{})
+
 	if err != nil || string(msg) != "CONNECTED" {
 		return fmt.Errorf("握手失败: %v", err)
 	}
 
 	sendSuccessResponse(conn, mode)
+	log.Printf("[代理] %s -> %s (隧道建立)", clientAddr, target)
 
-	// 3. 高性能双向转发
+	// 3. 双向转发
 	done := make(chan struct{}, 2)
-	var mu sync.Mutex // 保护 WS 写入并发安全
 
-	// 上行：本地 -> Worker (使用内存池)
+	// 上行：本地 -> Worker
 	go func() {
 		defer func() { done <- struct{}{} }()
 		buf := bufPool.Get().([]byte)
 		defer bufPool.Put(buf)
+
 		for {
-			conn.SetReadDeadline(time.Now().Add(300 * time.Second)) // 设置超时防止死连接
+			conn.SetReadDeadline(time.Now().Add(300 * time.Second))
 			n, err := conn.Read(buf)
 			if n > 0 {
-				mu.Lock()
-				// 关键：发送 BinaryMessage 触发 Worker 高速路径
-				err := wsConn.WriteMessage(websocket.BinaryMessage, buf[:n])
-				mu.Unlock()
-				if err != nil {
+				if err := wsConn.WriteMessage(websocket.BinaryMessage, buf[:n]); err != nil {
 					return
 				}
 			}
@@ -218,7 +236,7 @@ func runProxyServer(addr string) {
 	if err != nil {
 		log.Fatalf("监听失败: %v", err)
 	}
-	log.Printf("[代理] 服务器就绪: %s", addr)
+	log.Printf("[代理] 服务器就绪: %s (TCP Only)", addr)
 	for {
 		conn, err := listener.Accept()
 		if err != nil {
@@ -230,15 +248,13 @@ func runProxyServer(addr string) {
 
 func handleConnection(conn net.Conn) {
 	defer conn.Close()
-
-	// 读取第一个字节判断协议
 	buf := make([]byte, 1)
 	conn.SetReadDeadline(time.Now().Add(5 * time.Second))
 	n, err := conn.Read(buf)
 	if err != nil || n == 0 {
 		return
 	}
-	conn.SetReadDeadline(time.Time{}) // 重置 Deadline
+	conn.SetReadDeadline(time.Time{})
 
 	if buf[0] == 0x05 {
 		handleSOCKS5(conn, conn.RemoteAddr().String(), buf[0])
@@ -248,46 +264,28 @@ func handleConnection(conn net.Conn) {
 }
 
 func handleSOCKS5(conn net.Conn, clientAddr string, firstByte byte) {
-	// 1. 读取 NMETHODS (客户端支持的方法数量)
 	nMethodsBuf := make([]byte, 1)
 	if _, err := io.ReadFull(conn, nMethodsBuf); err != nil {
 		return
 	}
-	nMethods := int(nMethodsBuf[0])
-
-	// 2. 读取 METHODS (根据数量读取对应长度，而不是死读 255)
-	methods := make([]byte, nMethods)
+	methods := make([]byte, int(nMethodsBuf[0]))
 	if _, err := io.ReadFull(conn, methods); err != nil {
 		return
 	}
-
-	// 3. 响应：无需认证 (0x00)
 	conn.Write([]byte{0x05, 0x00})
 
-	// 4. 读取请求详情
 	header := make([]byte, 4)
 	if _, err := io.ReadFull(conn, header); err != nil {
 		return
 	}
 
-	// header[1] 是命令: 0x01=CONNECT, 0x03=UDP Associate
-	if header[1] != 0x01 {
-		if header[1] == 0x03 {
-			handleUDPAssociate(conn, clientAddr)
-			return
-		}
-		// 不支持的命令
-		return
-	}
-
-	// 5. 解析目标地址
 	var target string
-	switch header[3] { // ATYP
+	switch header[3] {
 	case 0x01: // IPv4
 		buf := make([]byte, 4)
 		io.ReadFull(conn, buf)
 		target = net.IP(buf).String()
-	case 0x03: // 域名
+	case 0x03: // Domain
 		buf := make([]byte, 1)
 		io.ReadFull(conn, buf)
 		domainLen := int(buf[0])
@@ -300,58 +298,41 @@ func handleSOCKS5(conn net.Conn, clientAddr string, firstByte byte) {
 		target = net.IP(buf).String()
 	}
 
-	// 6. 读取端口
 	portBuf := make([]byte, 2)
 	io.ReadFull(conn, portBuf)
 	port := int(portBuf[0])<<8 | int(portBuf[1])
 	target = fmt.Sprintf("%s:%d", target, port)
 
-	// 7. 发起隧道
-	const modeSOCKS5 = 1
-	handleTunnel(conn, target, clientAddr, modeSOCKS5, "")
+	if header[1] == 0x03 { // UDP ASSOCIATE
+		// 关键修改：明确拒绝 UDP，告诉浏览器不支持，促使其降级到 TCP
+		conn.Write([]byte{0x05, 0x07, 0x00, 0x01, 0, 0, 0, 0, 0, 0})
+		return
+	}
+
+	if header[1] != 0x01 { // Only CONNECT
+		return
+	}
+
+	handleTunnel(conn, target, clientAddr, 1, "")
 }
 
 func handleHTTP(conn net.Conn, clientAddr string, firstByte byte) {
-	// 使用 MultiReader 找回读取的第一个字节
 	reader := bufio.NewReader(io.MultiReader(strings.NewReader(string(firstByte)), conn))
 	req, err := http.ReadRequest(reader)
 	if err != nil {
 		return
 	}
-
 	target := req.Host
 	if !strings.Contains(target, ":") {
 		target += ":80"
 	}
-
 	if req.Method == "CONNECT" {
-		const modeHTTPConnect = 2
-		handleTunnel(conn, target, clientAddr, modeHTTPConnect, "")
+		handleTunnel(conn, target, clientAddr, 2, "")
 	} else {
-		// 普通 HTTP 代理，需要把首包拼回去转发
 		var buf bytes.Buffer
 		req.Write(&buf)
-		const modeHTTPProxy = 3
-		handleTunnel(conn, target, clientAddr, modeHTTPProxy, buf.String())
+		handleTunnel(conn, target, clientAddr, 3, buf.String())
 	}
-}
-
-func handleUDPAssociate(tcpConn net.Conn, clientAddr string) {
-	// 简单的 UDP 处理，绑定本地随机端口
-	udpAddr, _ := net.ResolveUDPAddr("udp", "127.0.0.1:0")
-	udpConn, err := net.ListenUDP("udp", udpAddr)
-	if err != nil {
-		return
-	}
-	defer udpConn.Close()
-
-	lAddr := udpConn.LocalAddr().(*net.UDPAddr)
-	// 回复客户端 UDP 端口
-	reply := []byte{0x05, 0x00, 0x00, 0x01, 127, 0, 0, 1, byte(lAddr.Port >> 8), byte(lAddr.Port)}
-	tcpConn.Write(reply)
-
-	// 保持 TCP 连接不关闭
-	io.Copy(io.Discard, tcpConn)
 }
 
 // ======================== 直连与辅助 ========================
@@ -362,14 +343,16 @@ func handleDirectConnection(conn net.Conn, target, clientAddr string, mode int, 
 		sendErrorResponse(conn, mode)
 		return err
 	}
+	if tConn, ok := targetConn.(*net.TCPConn); ok {
+		tConn.SetNoDelay(true)
+		tConn.SetReadBuffer(64 * 1024)
+		tConn.SetWriteBuffer(64 * 1024)
+	}
 	defer targetConn.Close()
-
 	sendSuccessResponse(conn, mode)
-
 	if firstFrame != "" {
 		targetConn.Write([]byte(firstFrame))
 	}
-
 	done := make(chan struct{}, 2)
 	go func() { io.Copy(targetConn, conn); done <- struct{}{} }()
 	go func() { io.Copy(conn, targetConn); done <- struct{}{} }()
@@ -393,13 +376,42 @@ func sendSuccessResponse(conn net.Conn, mode int) {
 	}
 }
 
-// ======================== ECH, DNS, 路由 ========================
+// ======================== ECH, 分流 ========================
+
+func shouldBypassProxy(target string) bool {
+	if routingMode == "none" {
+		return true
+	}
+	if routingMode == "global" {
+		return false
+	}
+	if routingMode == "bypass_cn" {
+		host, _, err := net.SplitHostPort(target)
+		if err != nil {
+			host = target
+		}
+		if ip := net.ParseIP(host); ip != nil {
+			return isChinaIP(host)
+		}
+		ips, err := net.LookupIP(host)
+		if err != nil {
+			return false
+		}
+		for _, ip := range ips {
+			if isChinaIP(ip.String()) {
+				return true
+			}
+		}
+		return false
+	}
+	return false
+}
 
 func prepareECH() error {
 	dohServers := []string{
 		dnsServer,
-		"https://dns.pub/dns-query",    // 腾讯
-		"https://doh.360.cn/dns-query", // 360
+		"https://dns.pub/dns-query",
+		"https://doh.360.cn/dns-query",
 	}
 	var lastErr error
 	for _, ds := range dohServers {
@@ -422,71 +434,29 @@ func prepareECH() error {
 
 func getECHList() ([]byte, error) {
 	echListMu.RLock()
-	// 只要有数据，直接返回，不检查时间！
-	// 时间检查交给后台 ticker 去做，这里要保证毫秒级响应
 	if len(echList) > 0 {
 		data := echList
 		echListMu.RUnlock()
 		return data, nil
 	}
 	echListMu.RUnlock()
-
-	// 只有在程序刚启动且初始化失败的情况下，这里才会执行
 	if err := prepareECH(); err != nil {
 		return nil, err
 	}
-
 	echListMu.RLock()
 	defer echListMu.RUnlock()
 	return echList, nil
 }
 
-func shouldBypassProxy(targetHost string) bool {
-	if routingMode == "none" {
-		return true
+func startECHAutoRefresh() {
+	ticker := time.NewTicker(55 * time.Minute)
+	defer ticker.Stop()
+	for range ticker.C {
+		_ = prepareECH()
 	}
-	if routingMode == "global" {
-		return false
-	}
-	if routingMode == "bypass_cn" {
-		if ip := net.ParseIP(targetHost); ip != nil {
-			return isChinaIP(targetHost)
-		}
-		// DNS 缓存
-		dnsCacheMu.RLock()
-		ips, found := dnsCache[targetHost]
-		dnsCacheMu.RUnlock()
-
-		if !found {
-			var err error
-			ips, err = net.LookupIP(targetHost)
-			if err != nil {
-				return false
-			}
-
-			dnsCacheMu.Lock()
-			dnsCache[targetHost] = ips
-			if len(dnsCache) > 2000 {
-				// 清理缓存防止溢出
-				dnsCache = make(map[string][]net.IP)
-			}
-			dnsCacheMu.Unlock()
-			time.AfterFunc(dnsCacheTTL, func() {
-				dnsCacheMu.Lock()
-				delete(dnsCache, targetHost)
-				dnsCacheMu.Unlock()
-			})
-		}
-		for _, ip := range ips {
-			if isChinaIP(ip.String()) {
-				return true
-			}
-		}
-	}
-	return false
 }
 
-// ======================== 基础工具函数 (网络/IP) ========================
+// ======================== 基础工具函数 ========================
 
 func dialWebSocketWithECH(maxRetries int) (*websocket.Conn, error) {
 	host, port, path, err := parseServerAddr(serverAddr)
@@ -497,7 +467,7 @@ func dialWebSocketWithECH(maxRetries int) (*websocket.Conn, error) {
 
 	for attempt := 1; attempt <= maxRetries; attempt++ {
 		if attempt > 1 {
-			time.Sleep(time.Duration(attempt) * 500 * time.Millisecond)
+			time.Sleep(200 * time.Millisecond)
 		}
 		echBytes, err := getECHList()
 		if err != nil {
@@ -508,7 +478,7 @@ func dialWebSocketWithECH(maxRetries int) (*websocket.Conn, error) {
 
 		dialer := websocket.Dialer{
 			TLSClientConfig:  tlsCfg,
-			HandshakeTimeout: 10 * time.Second,
+			HandshakeTimeout: 5 * time.Second,
 			ReadBufferSize:   64 * 1024,
 			WriteBufferSize:  64 * 1024,
 			Subprotocols:     []string{token},
@@ -520,7 +490,15 @@ func dialWebSocketWithECH(maxRetries int) (*websocket.Conn, error) {
 				if !strings.Contains(tAddr, ":") {
 					tAddr = net.JoinHostPort(serverIP, port)
 				}
-				return net.DialTimeout(network, tAddr, 8*time.Second)
+				conn, err := net.DialTimeout(network, tAddr, 5*time.Second)
+				if err == nil {
+					if tcpConn, ok := conn.(*net.TCPConn); ok {
+						tcpConn.SetNoDelay(true)
+						tcpConn.SetReadBuffer(64 * 1024)
+						tcpConn.SetWriteBuffer(64 * 1024)
+					}
+				}
+				return conn, err
 			}
 		}
 
@@ -549,7 +527,7 @@ func parseServerAddr(addr string) (host, port, path string, err error) {
 func queryHTTPSRecord(domain, dnsServer string) (string, error) {
 	u, _ := url.Parse(dnsServer)
 	dnsQuery := append([]byte{0, 1, 1, 0, 0, 1, 0, 0, 0, 0, 0, 0}, buildQName(domain)...)
-	dnsQuery = append(dnsQuery, 0, 65, 0, 1) // Type HTTPS(65)
+	dnsQuery = append(dnsQuery, 0, 65, 0, 1)
 
 	q := u.Query()
 	q.Set("dns", base64.RawURLEncoding.EncodeToString(dnsQuery))
@@ -557,20 +535,17 @@ func queryHTTPSRecord(domain, dnsServer string) (string, error) {
 
 	req, _ := http.NewRequest("GET", u.String(), nil)
 	req.Header.Set("Accept", "application/dns-message")
-
-	client := &http.Client{Timeout: 5 * time.Second}
+	client := &http.Client{Timeout: 3 * time.Second}
 	resp, err := client.Do(req)
 	if err != nil {
 		return "", err
 	}
 	defer resp.Body.Close()
-
 	body, _ := io.ReadAll(resp.Body)
 	return parseHTTPSRecord(body), nil
 }
 
 func parseHTTPSRecord(data []byte) string {
-	// 暴力扫描找 ECH (ID=5)
 	for i := 0; i < len(data)-4; i++ {
 		if data[i] == 0x00 && data[i+1] == 0x05 {
 			ln := int(binary.BigEndian.Uint16(data[i+2 : i+4]))
@@ -613,7 +588,7 @@ func buildTLSConfigWithECH(serverName string, echList []byte) (*tls.Config, erro
 
 func refreshECH() { _ = prepareECH() }
 
-// ======================== 中国 IP 列表加载逻辑 ========================
+// ======================== 中国 IP 列表逻辑 ========================
 
 func isChinaIP(ipStr string) bool {
 	ip := net.ParseIP(ipStr)
@@ -641,7 +616,6 @@ func isChinaIP(ipStr string) bool {
 }
 
 func checkAndLoadIPLists() error {
-	// 自动下载逻辑
 	const ipv4Url = "https://raw.githubusercontent.com/mayaxcn/china-ip-list/refs/heads/master/chn_ip.txt"
 	if _, err := os.Stat("chn_ip.txt"); os.IsNotExist(err) {
 		downloadFile(ipv4Url, "chn_ip.txt")
@@ -680,7 +654,8 @@ func checkAndLoadIPLists() error {
 }
 
 func downloadFile(url, path string) {
-	resp, err := http.Get(url)
+	client := &http.Client{Timeout: 30 * time.Second}
+	resp, err := client.Get(url)
 	if err != nil {
 		return
 	}
@@ -692,5 +667,3 @@ func downloadFile(url, path string) {
 	defer out.Close()
 	io.Copy(out, resp.Body)
 }
-
-func loadChinaIPV6List() error { return nil } // 简化：个人用户暂略过 IPv6 分流
