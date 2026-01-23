@@ -1,95 +1,128 @@
 import { connect } from 'cloudflare:sockets';
 
-let P_IP = '45.129.8.164:23333,72.18.200.146:7000';
+// 预处理 ProxyIP，避免每次请求都重复 split
+const P_IP_STR = '45.129.8.164:23333,72.18.200.146:7000';
+const P_IP_ARR = P_IP_STR.split(',').map(x => x.trim()).filter(Boolean);
 
+const ID = '6a6b6c6f-72f6-4e9a-b978-5e96c3b4aec0';
 
-let ID = '6a6b6c6f-72f6-4e9a-b978-5e96c3b4aec0';
-
-let D_L = [
+const D_L = [
     'mfa.gov.ua#SG', 'saas.sin.fan#JP', 'store.ubi.com#SG', 'cf.130519.xyz#KR', 'cf.008500.xyz#HK',
     'cf.090227.xyz#SG', 'cf.877774.xyz#HK', 'cdns.doon.eu.org#JP', 'sub.danfeng.eu.org#TW', 'cf.zhetengsha.eu.org#HK'
 ];
-// ------------------------------------------
+
+// 全局复用解码器，减少 GC 压力
+const TD = new TextDecoder();
 
 export default {
     async fetch(r, e) {
         try {
             const u = new URL(r.url);
             const uh = r.headers.get('Upgrade');
+            
+            // 匹配 WebSocket 路径
             if (uh === 'websocket' && u.pathname.includes(ID)) {
                 const h = u.searchParams.get('proxyip') || r.headers.get('proxyip');
                 return await xH(r, h);
             }
+            
+            // 匹配订阅路径
             if (u.pathname.includes(ID)) return gS(u.hostname, u.pathname);
-            return new Response(null, { status: 200 });
+            
+            return new Response('Not Found', { status: 404 });
         } catch (e) {
-            return new Response(null, { status: 500 });
+            return new Response(e.toString(), { status: 500 });
         }
     },
 };
 
+// 生成订阅 (Generate Subscription)
 function gS(h, p) {
     const l = D_L.map(i => {
-        let s = i.split('#'), ht = s[0], n = s[1] || ht, pt = 443;
-        if (ht.includes(':')) { let sp = ht.split(':'); ht = sp[0]; pt = sp[1]; }
-        let c = btoa(`none:${ID}`);
-        let sp = p.startsWith('/') ? p : '/' + p;
-        return `ss://${c}@${ht}:${pt}?plugin=v2ray-plugin;mode%3Dwebsocket;host%3D${h};path%3D${sp};tls;sni%3D${h};skip-cert-verify%3Dtrue;mux%3D0#${n}`;
+        let [ht, n] = i.split('#');
+        n = n || ht;
+        let pt = 443;
+        if (ht.includes(':')) {
+            const sp = ht.split(':');
+            ht = sp[0];
+            pt = sp[1];
+        }
+        // ss://BASE64(...)
+        const c = btoa(`none:${ID}`);
+        const sp = p.startsWith('/') ? p : '/' + p;
+        // 构造 V2Ray-Plugin 格式的 SS 链接
+        return `ss://${c}@${ht}:${pt}?plugin=v2ray-plugin;mode%3Dwebsocket;host%3D${h};path%3D${encodeURIComponent(sp)};tls;sni%3D${h};skip-cert-verify%3Dtrue;mux%3D0#${n}`;
     });
-    return new Response(btoa(unescape(encodeURIComponent(l.join('\n')))), { headers: { 'Content-Type': 'text/plain; charset=utf-8' } });
+    return new Response(btoa(unescape(encodeURIComponent(l.join('\n')))), { 
+        headers: { 'Content-Type': 'text/plain; charset=utf-8' } 
+    });
 }
 
+// 处理 WebSocket (Exchange Handler)
 async function xH(r, h) {
     const wp = new WebSocketPair();
     const [c, s] = Object.values(wp);
     s.accept();
+    
+    // 这里的 rc 用于在闭包中传递最终建立的 socket 对象
     let rc = { s: null };
     const ed = r.headers.get('sec-websocket-protocol') || '';
     
+    // 将 WebSocket 数据流导向处理逻辑
     rS(s, ed).pipeTo(new WritableStream({
         async write(ch) {
+            // 如果 TCP 连接已建立，直接透传数据
             if (rc.s) {
                 const w = rc.s.writable.getWriter();
                 await w.write(ch);
                 w.releaseLock();
                 return;
             }
+            // 这是一个新连接，需要解析协议头
             const ph = pH(ch);
-            if (ph.e) return;
-            // 去除协议头，获取真实负载
+            if (ph.e) return; // 协议头解析失败，忽略
+            
+            // 建立 TCP 连接 (去除协议头，只发负载)
             await cT(ch.slice(ph.i), s, rc, h, ph.h, ph.p);
         },
-    })).catch(() => {});
+    })).catch((err) => {
+        // console.error('Stream Error:', err);
+    });
+    
     return new Response(null, { status: 101, webSocket: c });
 }
 
+// 建立 TCP 连接 (Connect TCP)
 async function cT(d, ws, rc, h, th, tp) {
     const pD = async (dh, dp) => {
         const s = connect({ hostname: dh, port: dp });
         rc.s = s;
-        // 关键修复：必须等待 opened Promise 完成，
-        // 这样如果直连被 CF 阻断，会在这里抛出异常，进入 catch 块
+        // 关键逻辑：等待连接成功。如果 CF 阻断直连，这里会抛错
         await s.opened; 
         const w = s.writable.getWriter();
-        await w.write(d);
+        await w.write(d); // 写入首包数据 (payload)
         w.releaseLock();
+        // 管道：TCP -> WebSocket
         s.closed.catch(() => {}).finally(() => cC(ws));
         pP(s, ws);
     };
 
     try {
-        // 1. 尝试直连目标
+        // 1. 优先尝试直连目标地址
         await pD(th, tp);
     } catch (e) {
-        // 2. 直连失败（捕获到了 await s.opened 的错误），切换到 ProxyIP
-        const pl = P_IP.split(',').map(x => x.trim()).filter(x => x);
-        const t = h ? h : (pl.length ? pl[Math.floor(Math.random() * pl.length)] : null);
+        // 2. 直连失败，尝试 ProxyIP
+        // 随机选择一个 ProxyIP
+        const t = h ? h : (P_IP_ARR.length ? P_IP_ARR[Math.floor(Math.random() * P_IP_ARR.length)] : null);
+        
         if (t) {
             const dp = pA(t);
             try {
-                // 再次尝试通过 ProxyIP 连接
+                // 注意：这里是连接到 ProxyIP，但数据目标仍然是逻辑上的目标
+                // 通常 ProxyIP 场景下，这主要用于让 Worker 流量经过另一个节点
                 await pD(dp.h, dp.p);
             } catch (e2) {
+                // ProxyIP 也失败，关闭连接
                 cC(ws);
             }
         } else {
@@ -98,13 +131,23 @@ async function cT(d, ws, rc, h, th, tp) {
     }
 }
 
+// 包装 WebSocket 为 ReadableStream
 function rS(ws, ed) {
     let q = false;
     return new ReadableStream({
         start(c) {
-            ws.addEventListener('message', e => !q && c.enqueue(e.data));
-            ws.addEventListener('close', () => { if (!q) { cC(ws); c.close(); } });
+            ws.addEventListener('message', e => {
+                if (!q) c.enqueue(e.data);
+            });
+            ws.addEventListener('close', () => { 
+                if (!q) { 
+                    cC(ws); 
+                    c.close(); 
+                } 
+            });
             ws.addEventListener('error', e => c.error(e));
+            
+            // 处理 Early Data (V2Ray 0-RTT)
             const { d, e: err } = bA(ed);
             if (!err && d) c.enqueue(d);
         },
@@ -112,59 +155,78 @@ function rS(ws, ed) {
     });
 }
 
+// 管道：TCP Readable -> WebSocket Send (Pipe Proxy)
 async function pP(rs, ws) {
     await rs.readable.pipeTo(new WritableStream({
         async write(c, ctrl) {
-            if (ws.readyState !== 1) ctrl.error();
+            if (ws.readyState !== 1) { // WebSocket 不是 OPEN 状态
+                ctrl.error();
+                return;
+            }
             ws.send(c);
         },
-        abort() {},
+        abort() { cC(ws); },
     })).catch(() => cC(ws));
 }
 
+// 解析 ProxyIP 字符串 (Parse Address)
 function pA(s) {
     const l = s.lastIndexOf(':');
     if (l > 0) return { h: s.substring(0, l), p: parseInt(s.substring(l + 1)) || 443 };
     return { h: s, p: 443 };
 }
 
+// 解析协议头 (Parse Header) - 支持 IPv4, Hostname, IPv6
 function pH(b) {
     if (b.byteLength < 7) return { e: true };
     try {
         const v = new Uint8Array(b);
-        const t = v[0];
+        const t = v[0]; // 地址类型
         let i = 1;
         let h = '';
-        if (t === 1) { 
+        
+        if (t === 1) { // IPv4
             h = v.slice(1, 5).join('.'); 
             i += 4; 
-        } else if (t === 3) { 
+        } else if (t === 3) { // Domain
             const l = v[i]; 
             i += 1;
-            h = new TextDecoder().decode(b.slice(i, i + l)); 
+            h = TD.decode(b.slice(i, i + l)); 
             i += l; 
-        } else if (t === 4) { 
+        } else if (t === 4) { // IPv6
             const z = new DataView(b.slice(1, 17));
             let ip = []; 
             for(let k=0; k<8; k++) ip.push(z.getUint16(k*2).toString(16));
             h = ip.join(':'); 
             i += 16;
         } else {
-            return { e: true };
+            return { e: true }; // 不支持的类型
         }
+        
         const p = new DataView(b.slice(i, i + 2)).getUint16(0);
-        return { e: false, h: h, p: p, i: i + 2 };
+        return { e: false, h: h, p: p, i: i + 2 }; // i 为头部长度，用于截取 payload
     } catch (e) { return { e: true }; }
 }
 
+// Base64 解码 (Base64 Array)
 function bA(s) {
     if (!s) return { e: null };
     try {
-        const b = atob(s.replace(/-/g, '+').replace(/_/g, '/'));
+        // 处理 URL Safe Base64
+        s = s.replace(/-/g, '+').replace(/_/g, '/');
+        const pad = s.length % 4;
+        if(pad) s += '='.repeat(4 - pad);
+        
+        const b = atob(s);
         const a = new Uint8Array(b.length);
         for (let i = 0; i < b.length; i++) a[i] = b.charCodeAt(i);
         return { d: a.buffer, e: null };
     } catch (e) { return { e }; }
 }
 
-function cC(s) { try { if (s.readyState === 1 || s.readyState === 2) s.close(); } catch (e) {} }
+// 安全关闭 WebSocket (Close Connection)
+function cC(s) { 
+    try { 
+        if (s.readyState === 1 || s.readyState === 2) s.close(); 
+    } catch (e) {} 
+}
