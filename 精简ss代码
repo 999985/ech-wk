@@ -1,0 +1,170 @@
+import { connect } from 'cloudflare:sockets';
+
+let P_IP = '45.129.8.164:23333,72.18.200.146:7000';
+
+
+let ID = '6a6b6c6f-72f6-4e9a-b978-5e96c3b4aec0';
+
+let D_L = [
+    'mfa.gov.ua#SG', 'saas.sin.fan#JP', 'store.ubi.com#SG', 'cf.130519.xyz#KR', 'cf.008500.xyz#HK',
+    'cf.090227.xyz#SG', 'cf.877774.xyz#HK', 'cdns.doon.eu.org#JP', 'sub.danfeng.eu.org#TW', 'cf.zhetengsha.eu.org#HK'
+];
+// ------------------------------------------
+
+export default {
+    async fetch(r, e) {
+        try {
+            const u = new URL(r.url);
+            const uh = r.headers.get('Upgrade');
+            if (uh === 'websocket' && u.pathname.includes(ID)) {
+                const h = u.searchParams.get('proxyip') || r.headers.get('proxyip');
+                return await xH(r, h);
+            }
+            if (u.pathname.includes(ID)) return gS(u.hostname, u.pathname);
+            return new Response(null, { status: 200 });
+        } catch (e) {
+            return new Response(null, { status: 500 });
+        }
+    },
+};
+
+function gS(h, p) {
+    const l = D_L.map(i => {
+        let s = i.split('#'), ht = s[0], n = s[1] || ht, pt = 443;
+        if (ht.includes(':')) { let sp = ht.split(':'); ht = sp[0]; pt = sp[1]; }
+        let c = btoa(`none:${ID}`);
+        let sp = p.startsWith('/') ? p : '/' + p;
+        return `ss://${c}@${ht}:${pt}?plugin=v2ray-plugin;mode%3Dwebsocket;host%3D${h};path%3D${sp};tls;sni%3D${h};skip-cert-verify%3Dtrue;mux%3D0#${n}`;
+    });
+    return new Response(btoa(unescape(encodeURIComponent(l.join('\n')))), { headers: { 'Content-Type': 'text/plain; charset=utf-8' } });
+}
+
+async function xH(r, h) {
+    const wp = new WebSocketPair();
+    const [c, s] = Object.values(wp);
+    s.accept();
+    let rc = { s: null };
+    const ed = r.headers.get('sec-websocket-protocol') || '';
+    
+    rS(s, ed).pipeTo(new WritableStream({
+        async write(ch) {
+            if (rc.s) {
+                const w = rc.s.writable.getWriter();
+                await w.write(ch);
+                w.releaseLock();
+                return;
+            }
+            const ph = pH(ch);
+            if (ph.e) return;
+            // 去除协议头，获取真实负载
+            await cT(ch.slice(ph.i), s, rc, h, ph.h, ph.p);
+        },
+    })).catch(() => {});
+    return new Response(null, { status: 101, webSocket: c });
+}
+
+async function cT(d, ws, rc, h, th, tp) {
+    const pD = async (dh, dp) => {
+        const s = connect({ hostname: dh, port: dp });
+        rc.s = s;
+        // 关键修复：必须等待 opened Promise 完成，
+        // 这样如果直连被 CF 阻断，会在这里抛出异常，进入 catch 块
+        await s.opened; 
+        const w = s.writable.getWriter();
+        await w.write(d);
+        w.releaseLock();
+        s.closed.catch(() => {}).finally(() => cC(ws));
+        pP(s, ws);
+    };
+
+    try {
+        // 1. 尝试直连目标
+        await pD(th, tp);
+    } catch (e) {
+        // 2. 直连失败（捕获到了 await s.opened 的错误），切换到 ProxyIP
+        const pl = P_IP.split(',').map(x => x.trim()).filter(x => x);
+        const t = h ? h : (pl.length ? pl[Math.floor(Math.random() * pl.length)] : null);
+        if (t) {
+            const dp = pA(t);
+            try {
+                // 再次尝试通过 ProxyIP 连接
+                await pD(dp.h, dp.p);
+            } catch (e2) {
+                cC(ws);
+            }
+        } else {
+            cC(ws);
+        }
+    }
+}
+
+function rS(ws, ed) {
+    let q = false;
+    return new ReadableStream({
+        start(c) {
+            ws.addEventListener('message', e => !q && c.enqueue(e.data));
+            ws.addEventListener('close', () => { if (!q) { cC(ws); c.close(); } });
+            ws.addEventListener('error', e => c.error(e));
+            const { d, e: err } = bA(ed);
+            if (!err && d) c.enqueue(d);
+        },
+        cancel() { q = true; cC(ws); }
+    });
+}
+
+async function pP(rs, ws) {
+    await rs.readable.pipeTo(new WritableStream({
+        async write(c, ctrl) {
+            if (ws.readyState !== 1) ctrl.error();
+            ws.send(c);
+        },
+        abort() {},
+    })).catch(() => cC(ws));
+}
+
+function pA(s) {
+    const l = s.lastIndexOf(':');
+    if (l > 0) return { h: s.substring(0, l), p: parseInt(s.substring(l + 1)) || 443 };
+    return { h: s, p: 443 };
+}
+
+function pH(b) {
+    if (b.byteLength < 7) return { e: true };
+    try {
+        const v = new Uint8Array(b);
+        const t = v[0];
+        let i = 1;
+        let h = '';
+        if (t === 1) { 
+            h = v.slice(1, 5).join('.'); 
+            i += 4; 
+        } else if (t === 3) { 
+            const l = v[i]; 
+            i += 1;
+            h = new TextDecoder().decode(b.slice(i, i + l)); 
+            i += l; 
+        } else if (t === 4) { 
+            const z = new DataView(b.slice(1, 17));
+            let ip = []; 
+            for(let k=0; k<8; k++) ip.push(z.getUint16(k*2).toString(16));
+            h = ip.join(':'); 
+            i += 16;
+        } else {
+            return { e: true };
+        }
+        const p = new DataView(b.slice(i, i + 2)).getUint16(0);
+        return { e: false, h: h, p: p, i: i + 2 };
+    } catch (e) { return { e: true }; }
+}
+
+function bA(s) {
+    if (!s) return { e: null };
+    try {
+        const b = atob(s.replace(/-/g, '+').replace(/_/g, '/'));
+        const a = new Uint8Array(b.length);
+        for (let i = 0; i < b.length; i++) a[i] = b.charCodeAt(i);
+        return { d: a.buffer, e: null };
+    } catch (e) { return { e }; }
+}
+
+function cC(s) { try { if (s.readyState === 1 || s.readyState === 2) s.close(); } catch (e) {} }
