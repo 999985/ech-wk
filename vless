@@ -1,14 +1,8 @@
 import { connect } from 'cloudflare:sockets';
 
-// ==============================================================================
-// 1. 配置区域 (Configuration) - 仅修改此处即可
-// ==============================================================================
 const CONFIG = {
-    // 你的 UUID (原 userID)
     TOKEN: '7814622e-cffe-4920-a522-efdd816e037c',
 
-    // 备用节点列表 (原 proxyIPs) - 支持端口
-    // 逻辑：直连失败 -> 尝试节点1 -> 尝试节点2 ... -> 结束
     UPSTREAMS: [
         '128.241.251.81:40001',
         '69.63.223.15:60010',
@@ -20,17 +14,12 @@ const CONFIG = {
         'sjc.o00o.ooo'
     ],
 
-    // 伪装域名列表 (用于生成客户端配置)
     DOMAINS: [
         'visa.com.hk', 'ip.sb', 'icook.tw', 'shopify.com', 
         'skk.moe', 'cdn.tzpro.xyz', 'bestcf.top', 
         'cf.090227.xyz', 'cf.zhetengsha.eu.org'
     ]
 };
-
-// ==============================================================================
-// 2. 核心逻辑 (Core Logic) - 这里的变量名已被混淆
-// ==============================================================================
 
 export default {
     async fetch(req, env, ctx) {
@@ -39,20 +28,17 @@ export default {
             const headers = req.headers;
             const upgrade = headers.get('Upgrade');
             
-            // 提取路径中的 ID (如果存在)
             let rawPath = url.pathname.slice(1);
             let targetToken = rawPath;
             let currentUpstreams = [...CONFIG.UPSTREAMS];
 
-            // 动态覆盖参数检查 /param=ip:port
             if (rawPath.includes('=')) {
                 const segs = rawPath.split('/');
-                // 简单的路径参数解析
                 segs.forEach(seg => {
                     if (seg.includes('=')) {
                         const [k, v] = seg.split('=');
                         if (k === 'node' || k === 'proxyip') {
-                            currentUpstreams = [v]; // 强制覆盖
+                            currentUpstreams = [v]; 
                         }
                     } else if (isValidId(seg)) {
                         targetToken = seg;
@@ -60,7 +46,6 @@ export default {
                 });
             }
 
-            // 非 WebSocket 请求处理 (返回订阅或欢迎语)
             if (upgrade !== 'websocket') {
                 if (url.pathname === '/') {
                     return new Response('System operational.', { status: 200 });
@@ -74,7 +59,6 @@ export default {
                 }
             }
 
-            // WebSocket 流量转发
             return await createTunnel(req, currentUpstreams);
         } catch (err) {
             return new Response('Internal Error', { status: 500 });
@@ -82,9 +66,6 @@ export default {
     }
 };
 
-/**
- * 建立流量隧道
- */
 async function createTunnel(req, nodes) {
     const webSocketPair = new WebSocketPair();
     const [client, server] = Object.values(webSocketPair);
@@ -94,19 +75,15 @@ async function createTunnel(req, nodes) {
     const earlyData = req.headers.get('sec-websocket-protocol') || '';
     const incomingStream = createIncomingStream(server, earlyData);
 
-    // 状态保持
     let netSocket = { conn: null };
     let udpWriter = null;
     let isDnsQuery = false;
 
-    // 数据管道处理
     incomingStream.pipeTo(new WritableStream({
         async write(chunk, controller) {
-            // UDP/DNS 旁路处理
             if (isDnsQuery && udpWriter) {
                 return udpWriter(chunk);
             }
-            // 已建立连接，直接转发
             if (netSocket.conn) {
                 const writer = netSocket.conn.writable.getWriter();
                 await writer.write(chunk);
@@ -114,14 +91,12 @@ async function createTunnel(req, nodes) {
                 return;
             }
 
-            // 解析协议头 (VLESS Header Parsing)
             const meta = parseProtocolHeader(chunk, CONFIG.TOKEN);
             
             if (meta.error) {
                 throw new Error(meta.msg);
             }
 
-            // 检查是否为 UDP (仅允许 DNS 53)
             if (meta.isUDP) {
                 if (meta.port === 53) {
                     isDnsQuery = true;
@@ -133,12 +108,9 @@ async function createTunnel(req, nodes) {
                     throw new Error('UDP block');
                 }
             }
-
-            // 开始 TCP 转发逻辑
             const respHeader = new Uint8Array([meta.ver[0], 0]);
             const payload = chunk.slice(meta.headLen);
             
-            // 执行连接策略：直连 -> 轮循
             await establishConnection(
                 netSocket, 
                 meta.addr, 
@@ -156,13 +128,9 @@ async function createTunnel(req, nodes) {
     return new Response(null, { status: 101, webSocket: client });
 }
 
-/**
- * 核心连接逻辑：支持故障转移
- */
 async function establishConnection(netSocket, targetHost, targetPort, payload, ws, respHeader, nodes) {
     let nodeIndex = 0;
 
-    // 底层连接函数
     async function dial(host, port) {
         const s = connect({ hostname: host, port: port });
         netSocket.conn = s;
@@ -172,7 +140,6 @@ async function establishConnection(netSocket, targetHost, targetPort, payload, w
         return s;
     }
 
-    // 重试/轮循控制器
     async function nextNode() {
         if (nodeIndex >= nodes.length) {
             safeClose(ws);
@@ -184,20 +151,15 @@ async function establishConnection(netSocket, targetHost, targetPort, payload, w
         const nextHost = parts[0];
         const nextPort = parts[1] ? parseInt(parts[1]) : targetPort;
 
-        // 递归尝试下一个节点
         const s = await dial(nextHost, nextPort);
         bindSocketToWs(s, ws, respHeader, nextNode);
     }
 
-    // 1. 优先尝试直连目标
     const s = await dial(targetHost, targetPort);
-    // 2. 如果直连无响应，触发 nextNode (开始轮循代理列表)
     bindSocketToWs(s, ws, respHeader, nextNode);
 }
 
-/**
- * 将 TCP Socket 数据转回 WebSocket
- */
+
 async function bindSocketToWs(tcp, ws, header, retryCallback) {
     let headerSent = false;
     let hasData = false;
@@ -218,22 +180,17 @@ async function bindSocketToWs(tcp, ws, header, retryCallback) {
         safeClose(ws);
     });
 
-    // 如果连接关闭且从未收到过数据，判定为连接失败，执行重试
     if (!hasData && retryCallback) {
         retryCallback();
     }
 }
 
-/**
- * 协议头解析器 (去特征化)
- */
 function parseProtocolHeader(buf, validId) {
     if (buf.byteLength < 24) return { error: true, msg: 'Data too short' };
     
     const ver = new Uint8Array(buf.slice(0, 1));
     const idBytes = new Uint8Array(buf.slice(1, 17));
     
-    // 校验 ID
     if (stringifyId(idBytes) !== validId) {
         return { error: true, msg: 'Auth failed' };
     }
@@ -285,9 +242,6 @@ function parseProtocolHeader(buf, validId) {
     };
 }
 
-/**
- * 辅助函数：WebSocket 流化
- */
 function createIncomingStream(ws, earlyDataB64) {
     let canceled = false;
     return new ReadableStream({
@@ -312,14 +266,11 @@ function createIncomingStream(ws, earlyDataB64) {
     });
 }
 
-/**
- * 辅助函数：DNS over HTTPS 旁路
- */
+
 async function handleDnsBypass(ws, prefix) {
     let sentPrefix = false;
     const transform = new TransformStream({
         transform(chunk, ctrl) {
-            // 简单的 UDP 包解包逻辑
             let idx = 0;
             while (idx < chunk.byteLength) {
                 const len = new DataView(chunk.slice(idx, idx+2)).getUint16(0);
@@ -351,10 +302,6 @@ async function handleDnsBypass(ws, prefix) {
     return { write: c => w.write(c) };
 }
 
-// ==============================================================================
-// 3. 工具函数 (Utilities)
-// ==============================================================================
-
 function parseEarlyData(b64) {
     if (!b64) return null;
     try {
@@ -373,7 +320,7 @@ function isValidId(str) {
     return /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(str);
 }
 
-// 简单的 ID 序列化
+
 const hexTable = Array.from({length: 256}, (_, i) => (i + 256).toString(16).slice(1));
 function stringifyId(arr) {
     const s = (idx) => hexTable[arr[idx]];
