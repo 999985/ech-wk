@@ -3,8 +3,7 @@ import { connect } from 'cloudflare:sockets';
 // ==========================================
 // 1. 配置区域
 // ==========================================
-const FIXED_FALLBACK_IPS = []; // 静态兜底IP
-const TOKEN = '1'; 
+const TOKEN = '135'; 
 const MAX_FAILURES = 5;
 
 export default {
@@ -19,7 +18,6 @@ export default {
       }
       
       if (url.pathname === '/admin' || url.pathname.startsWith('/api/')) {
-        // 增加对 /admin 路径的 Token 校验
         if (url.searchParams.get('token') !== TOKEN) {
           return new Response('', { status: 401 });
         }
@@ -39,7 +37,7 @@ export default {
 };
 
 // ######################################################################
-// 区域 A: 代理核心 (优先级：SOCKS5 -> 直连 -> 优选节点 -> 兜底)
+// 区域 A: 代理核心 (优先级：SOCKS5 -> 直连 -> KV兜底 -> 优选节点)
 // ######################################################################
 async function Proxy_Handler(request, env, ctx) {
   const protocolHeader = request.headers.get('Sec-WebSocket-Protocol');
@@ -72,7 +70,6 @@ async function Proxy_HandleSession(webSocket, env) {
         const parts = Utils_ParseTarget(data);
         if (!parts) return close();
         
-        // 建立连接
         remoteSocket = await Proxy_RaceConnect(parts.host, parts.port, env);
         if (!remoteSocket) return close();
         
@@ -91,7 +88,7 @@ async function Proxy_RaceConnect(host, port, env) {
   const options = { secureTransport: 'off', allowHalfOpen: false, noDelay: true };
 
   // ============================================================
-  // 优先级 1: SOCKS5 代理 (强制优先)
+  // 优先级 1: SOCKS5 代理
   // ============================================================
   if (env && env.KV) {
     try {
@@ -114,28 +111,32 @@ async function Proxy_RaceConnect(host, port, env) {
   } catch (e) {}
 
   // ============================================================
-  // 优先级 3: 优选节点
+  // 优先级 3: 静态兜底 IP (从 KV 动态获取)
   // ============================================================
   if (env && env.KV) {
-    const raw = await env.KV.get('FALLBACK_IPS', { type: 'json' });
-    if (raw && raw.length) {
-      const validNodes = raw.filter(n => n.lat > 0);
-      const homeNodes = validNodes.filter(n => n.info?.type === 'home').sort((a, b) => a.lat - b.lat);
-      for (const node of homeNodes) {
-        try { return await Proxy_ConnectTo(host, port, node.ip, options); } catch (err) {}
+    try {
+      const staticFallbacks = await env.KV.get('STATIC_FALLBACK', { type: 'json' });
+      if (staticFallbacks && staticFallbacks.length) {
+        for (const fixedIp of staticFallbacks) {
+          try { return await Proxy_ConnectTo(host, port, fixedIp, options); } catch (err) {}
+        }
       }
-      const centerNodes = validNodes.filter(n => n.info?.type !== 'home').sort((a, b) => a.lat - b.lat);
-      for (const node of centerNodes) {
-        try { return await Proxy_ConnectTo(host, port, node.ip, options); } catch (err) {}
-      }
-    }
+    } catch (err) {}
   }
 
   // ============================================================
-  // 优先级 4: 静态兜底 IP
+  // 优先级 4: 优选节点池
   // ============================================================
-  for (const fixedIp of FIXED_FALLBACK_IPS) {
-    try { return await Proxy_ConnectTo(host, port, fixedIp, options); } catch (err) {}
+  if (env && env.KV) {
+    try {
+      const raw = await env.KV.get('FALLBACK_IPS', { type: 'json' });
+      if (raw && raw.length) {
+        const validNodes = raw.filter(n => n.lat > 0).sort((a, b) => a.lat - b.lat);
+        for (const node of validNodes) {
+          try { return await Proxy_ConnectTo(host, port, node.ip, options); } catch (err) {}
+        }
+      }
+    } catch (err) {}
   }
 
   return null;
@@ -202,10 +203,10 @@ async function Proxy_Pump(reader, webSocket) {
 async function Cron_Job(env) {
   const raw = await env.KV.get('FALLBACK_IPS', { type: 'json' });
   if (!raw) return;
-  let nodes = raw.map(item => typeof item === 'string' ? { ip: item, lat: -1, fails: 0, info: {}, ts: 0 } : item);
+  let nodes = raw.map(item => typeof item === 'string' ? { ip: item, lat: -1, fails: 0, ts: 0 } : item);
   const candidates = nodes.sort(() => Math.random() - 0.5).slice(0, 8);
   await Promise.all(candidates.map(async (node) => {
-    const res = await Admin_SingleTest(node.ip, false); 
+    const res = await Admin_SingleTest(node.ip); 
     if (res.success) { node.lat = res.latency; node.fails = 0; node.ts = Date.now(); } 
     else { node.lat = -1; node.fails = (node.fails || 0) + 1; }
     const idx = nodes.findIndex(n => n.ip === node.ip);
@@ -254,8 +255,18 @@ async function Admin_Api(request, env, isKvBound) {
     return new Response(JSON.stringify(res), { headers });
   }
 
+  // --- 静态兜底节点的 API ---
+  if (url.pathname === '/api/static-fallback-get') {
+    if (!isKvBound) return new Response('[]', { headers });
+    return new Response(JSON.stringify(await env.KV.get('STATIC_FALLBACK', { type: 'json' }) || []), { headers });
+  }
+  if (url.pathname === '/api/static-fallback-set') {
+    if (!isKvBound) return new Response('Err KV', { status: 500 });
+    await env.KV.put('STATIC_FALLBACK', JSON.stringify(await request.json()));
+    return new Response('OK', { headers });
+  }
+
   if (url.pathname === '/api/test-single') return new Response(JSON.stringify(await Admin_DualTest(url.searchParams.get('ip'))), { headers });
-  if (url.pathname === '/api/test-speed') return new Response(JSON.stringify(await Admin_SpeedMeasure(url.searchParams.get('ip'))), { headers });
 
   if (!isKvBound) return new Response(JSON.stringify({ error: 'KV_MISSING' }), { status: 500 });
   let list = (await env.KV.get('FALLBACK_IPS', { type: 'json' })) || [];
@@ -264,7 +275,7 @@ async function Admin_Api(request, env, isKvBound) {
     const body = await request.json().catch(()=>({}));
     if (url.pathname === '/api/batch-add') {
       const existSet = new Set(list.map(n => n.ip));
-      (body.ips || []).forEach(ip => { if (!existSet.has(ip)) list.push({ ip, lat: -1, fails: 0, info: {}, ts: Date.now() }); });
+      (body.ips || []).forEach(ip => { if (!existSet.has(ip)) list.push({ ip, lat: -1, fails: 0, ts: Date.now() }); });
     } else if (url.pathname === '/api/del') {
       list = list.filter(n => n.ip !== body.ip);
     } else if (url.pathname === '/api/batch-del') {
@@ -289,12 +300,10 @@ async function Admin_TestSocksConnection(conf) {
   let successCount = 0;
   let lastErr = null;
 
-  // 循环测速 3 次
   for (let i = 0; i < 3; i++) {
     const start = Date.now();
     let socket;
     try {
-      // 尝试连接 google.com:443
       socket = await Socks5_Connect(conf, 'www.google.com', 443);
       const time = Date.now() - start;
       if (socket) {
@@ -306,12 +315,10 @@ async function Admin_TestSocksConnection(conf) {
       if (socket) socket.close();
       lastErr = e;
     }
-    // 每次间隔 200ms 避免过快
     if(i < 2) await new Promise(r => setTimeout(r, 200)); 
   }
 
   if (successCount > 0) {
-    // 取平均延迟
     return { success: true, latency: Math.round(totalTime / successCount) };
   } else {
     return { success: false, msg: lastErr ? (lastErr.message || '连接超时') : '所有尝试均失败' };
@@ -319,13 +326,13 @@ async function Admin_TestSocksConnection(conf) {
 }
 
 async function Admin_DualTest(ipStr) {
-  const r1 = await Admin_SingleTest(ipStr, true);
+  const r1 = await Admin_SingleTest(ipStr);
   if (!r1.success) return r1;
-  const r2 = await Admin_SingleTest(ipStr, false);
+  const r2 = await Admin_SingleTest(ipStr);
   return { status: 'ok', success: true, latency: Math.round((r1.latency + (r2.success?r2.latency:r1.latency))/2), ...r1 };
 }
 
-async function Admin_SingleTest(ipStr, checkGeo = true) {
+async function Admin_SingleTest(ipStr) {
   const { host, port } = Utils_ParseAddr(ipStr);
   let socket; const start = Date.now();
   try {
@@ -333,51 +340,20 @@ async function Admin_SingleTest(ipStr, checkGeo = true) {
     await Promise.race([socket.opened, new Promise((_, r) => setTimeout(() => r(new Error('T')), 2000))]);
     const tcpTime = Date.now() - start;
     socket.close();
-    let geo = { country: '', isp: '', type: 'unknown' };
-    if(checkGeo) {
-      const gres = await fetch(`http://ip-api.com/json/${host}?fields=status,countryCode,isp,hosting`).then(r=>r.json()).catch(()=>({}));
-      if(gres.status === 'success') geo = { country: gres.countryCode, isp: gres.isp, type: gres.hosting?'center':'home' };
-    }
-    return { success: true, latency: tcpTime, ...geo };
+    return { success: true, latency: tcpTime };
   } catch (e) { if(socket) socket.close(); return { success: false, latency: -1 }; }
-}
-
-async function Admin_SpeedMeasure(ipStr) {
-  const { host, port } = Utils_ParseAddr(ipStr);
-  let socket; 
-  try {
-    socket = connect({ hostname: host, port: port || 443 }, { secureTransport: 'off' });
-    await Promise.race([socket.opened, new Promise((_, r) => setTimeout(() => r(new Error('T')), 2000))]);
-    const writer = socket.writable.getWriter(), reader = socket.readable.getReader();
-    await writer.write(new TextEncoder().encode(`GET /__down?bytes=20000000 HTTP/1.1\r\nHost: speed.cloudflare.com\r\nConnection: close\r\n\r\n`));
-    let total = 0, start = Date.now();
-    while (Date.now() - start < 2500) {
-      const { value, done } = await Promise.race([reader.read(), new Promise(r => setTimeout(() => r({done:true}), 2500))]);
-      if (done || !value) break;
-      total += value.byteLength;
-      if (total > 0 && Date.now() - start > 1000 && total < 10240) break; 
-    }
-    const duration = (Date.now() - start) / 1000;
-    const mbps = duration > 0 ? ((total * 8) / (duration * 1000000)) : 0;
-    writer.releaseLock(); reader.releaseLock(); socket.close();
-    return (mbps > 0.01) ? { success: true, speed: parseFloat(mbps.toFixed(2)) } : { success: false, speed: 0 };
-  } catch (e) { if(socket) socket.close(); return { success: false, speed: 0 }; }
 }
 
 // ######################################################################
 // 区域 D: 面板
 // ######################################################################
-// ==========================================
-// ==========================================
-// 替换原有的 Admin_Panel 函数 (包含增删改查、导入导出、测速、排序)
-// ==========================================
 async function Admin_Panel(request, env, isKvBound) {
   const html = `
 <!DOCTYPE html>
 <html lang="zh-CN">
 <head>
 <meta charset="UTF-8"><meta name="viewport" content="width=device-width, initial-scale=1">
-<title>节点管理 Pro Max</title>
+<title>节点管理 (精简测速版)</title>
 <style>
 :root{
   --p:#3b82f6; --bg:#f8fafc; --card:#ffffff; --txt:#0f172a; --sec:#64748b;
@@ -409,17 +385,12 @@ input[type=text],input[type=password],input[type=number]{width:100%;padding:10px
 .tabs{display:flex;gap:6px;margin-bottom:16px;overflow-x:auto;padding-bottom:2px;}
 .tab{padding:6px 14px;border-radius:20px;border:1px solid var(--brd);background:var(--card);color:var(--sec);cursor:pointer;font-size:0.85rem;font-weight:600;white-space:nowrap;transition:0.2s;}
 .tab.active{background:var(--p);color:#fff;border-color:var(--p);}
-.flag-img{width:20px;height:15px;object-fit:cover;border-radius:2px;display:inline-block;vertical-align:text-bottom;margin-right:4px;}
 .grid{display:grid;grid-template-columns:repeat(auto-fill,minmax(260px,1fr));gap:14px;}
 .item{background:var(--card);border:1px solid var(--brd);border-radius:12px;padding:14px;position:relative;transition:all 0.2s;display:flex;flex-direction:column;gap:8px;}
-.item.best{background:linear-gradient(145deg, var(--card), #f0fdf4);} 
-@media(prefers-color-scheme:dark){.item.best{background:linear-gradient(145deg, var(--card), #064e3b);}}
 @keyframes pulse{0%{box-shadow:0 0 0 0 rgba(245,158,11,0.4);} 70%{box-shadow:0 0 0 8px rgba(245,158,11,0);} 100%{box-shadow:0 0 0 0 rgba(245,158,11,0);}}
 .testing-now{border-color:var(--warn) !important; animation:pulse 1.5s infinite;}
 .tag{padding:3px 8px;border-radius:6px;font-size:0.8rem;font-weight:600;display:flex;align-items:center;gap:4px;}
 .t-lat{color:#fff;} .t-lat.ok{background:var(--green);} .t-lat.mid{background:var(--warn);} .t-lat.bad{background:var(--red);}
-.t-cnt{background:var(--bg);border:1px solid var(--brd);color:var(--txt);}
-.t-spd{background:rgba(59, 130, 246, 0.1);color:var(--p);border:1px solid rgba(59, 130, 246, 0.2);}
 .bar-box{width:100%;background:var(--brd);height:8px;border-radius:4px;margin-top:12px;overflow:hidden;display:none;}
 .bar-fill{height:100%; width:0; transition:width 0.2s; background:var(--p);}
 .modal{position:fixed;top:0;left:0;width:100%;height:100%;background:rgba(0,0,0,0.5);z-index:99;display:none;justify-content:center;align-items:center;backdrop-filter:blur(3px);}
@@ -455,7 +426,8 @@ input[type=text],input[type=password],input[type=number]{width:100%;padding:10px
   <div style="display:flex;gap:10px;flex-wrap:wrap;">
     <button class="btn p" id="addBtn" onclick="addNodes()">➕ 添加节点</button>
     <button class="btn o" onclick="openSocks()">⚙️ SOCKS5 设置 (落地)</button>
-    <button class="btn s" onclick="openExp()">💾 导出</button>
+    <button class="btn o" onclick="openStaticFallback()">🛡️ 兜底节点</button>
+    <button class="btn s" onclick="openExp()">💾 导出可用</button>
     <button class="btn o" style="color:var(--red)" onclick="openReset()">⚠️ 清空</button>
   </div>
 </div>
@@ -463,22 +435,19 @@ input[type=text],input[type=password],input[type=number]{width:100%;padding:10px
 <div class="card">
   <div class="stats-bar">
     <div class="stat-item"><span class="stat-lbl">总节点</span><span class="stat-val" id="stTotal">-</span></div>
-    <div class="stat-item"><span class="stat-lbl">有效</span><span class="stat-val" style="color:var(--green)" id="stOk">-</span></div>
-    <div class="stat-item"><span class="stat-lbl">家宽</span><span class="stat-val" style="color:var(--p)" id="stHome">-</span></div>
+    <div class="stat-item"><span class="stat-lbl">有效连接</span><span class="stat-val" style="color:var(--green)" id="stOk">-</span></div>
     <div class="stat-item"><span class="stat-lbl">平均延迟</span><span class="stat-val" id="stAvg">-</span></div>
   </div>
 
-  <input class="sch" style="width:100%;padding:10px;border:1px solid var(--brd);border-radius:10px;margin-bottom:15px;background:var(--bg);color:var(--txt);" id="sch" placeholder="🔍 搜索 IP / 国家 / ISP" oninput="onSearch()">
+  <input class="sch" style="width:100%;padding:10px;border:1px solid var(--brd);border-radius:10px;margin-bottom:15px;background:var(--bg);color:var(--txt);" id="sch" placeholder="🔍 搜索 IP/域名" oninput="onSearch()">
 
   <div class="tabs">
     <div class="tab active" onclick="setFilter('all', this)">全部</div>
-    <div class="tab" onclick="setFilter('home', this)">🏠 家宽</div>
-    <div class="tab" onclick="setFilter('center', this)">🏢 机房</div>
     <div class="tab" onclick="setFilter('fail', this)">❌ 失败</div>
   </div>
 
   <div style="display:flex;gap:10px;margin-bottom:15px;align-items:center;">
-    <button class="btn g" id="tBtn" onclick="runTest()">⚡ 全量测速 (含下载)</button>
+    <button class="btn g" id="tBtn" onclick="runTest()">⚡ 全量可用性测试</button>
     <button class="btn r" onclick="cleanBad()">🧹 删无效</button>
     <button class="btn o" style="margin-left:auto" onclick="init()">🔄 刷新</button>
   </div>
@@ -494,11 +463,19 @@ input[type=text],input[type=password],input[type=number]{width:100%;padding:10px
 
 <div id="modal" class="modal"><div class="m-box" id="mContent"></div></div>
 
-<!-- SOCKS 设置弹窗模板 -->
+<div id="tplStaticFallback" style="display:none">
+  <h3>🛡️ 配置全局兜底节点</h3>
+  <p style="font-size:0.85rem;color:var(--sec);margin-bottom:15px;line-height:1.5;">当 SOCKS5 代理和直连均失效时，系统会优先尝试这里的兜底节点，最后再尝试优选节点池。</p>
+  <textarea id="staticFallbackInp" style="height:150px;" placeholder="每行一个 IP 或 域名:端口\n例如:\n198.51.100.1\nbackup.domain.com:8443"></textarea>
+  <div style="display:flex; justify-content:flex-end; gap:10px;">
+    <button class="btn s" onclick="closeModal()">取消</button>
+    <button class="btn p" onclick="saveStaticFallback()">💾 保存并应用</button>
+  </div>
+</div>
+
 <div id="tplSocks" style="display:none">
   <h3>配置 SOCKS5 出口 (Landing IP)</h3>
 
-  <!-- 编辑模式视图 -->
   <div id="s5EditBox" style="display:none; background:var(--bg); border:1px solid var(--p); padding:15px; border-radius:8px; margin-bottom:15px;">
       <h4 style="margin-top:0; color:var(--p);">✎ 编辑节点信息</h4>
       <div style="display:grid; grid-template-columns: 2fr 1fr; gap:10px; margin-bottom:10px;">
@@ -511,7 +488,7 @@ input[type=text],input[type=password],input[type=number]{width:100%;padding:10px
       </div>
       <div style="margin-bottom:15px;">
          <label class="form-lbl">备注 (Tag)</label>
-         <input type="text" id="edTag" placeholder="例如：香港家宽 #1">
+         <input type="text" id="edTag" placeholder="例如：香港 #1">
       </div>
       <div style="display:flex; justify-content:flex-end; gap:10px;">
          <button class="btn o" onclick="cancelSocksEdit()">取消</button>
@@ -519,7 +496,6 @@ input[type=text],input[type=password],input[type=number]{width:100%;padding:10px
       </div>
   </div>
   
-  <!-- 主列表视图 -->
   <div id="s5MainView">
       <div style="display:flex;justify-content:space-between;align-items:center;background:var(--bg);padding:10px;border-radius:8px;border:1px solid var(--brd);margin-bottom:15px;">
         <div style="display:flex;flex-direction:column;">
@@ -536,8 +512,8 @@ input[type=text],input[type=password],input[type=number]{width:100%;padding:10px
       <div class="form-grp">
          <label class="form-lbl">当前生效配置</label>
          <div style="background:var(--p);color:#fff;padding:10px;border-radius:8px;font-family:monospace;font-size:0.9rem;display:flex;justify-content:space-between;align-items:center;">
-            <span id="s5ActiveStr">未配置</span>
-            <span id="s5ActiveTag" class="tag" style="background:rgba(255,255,255,0.2);color:#fff;font-weight:normal;display:none;"></span>
+             <span id="s5ActiveStr">未配置</span>
+             <span id="s5ActiveTag" class="tag" style="background:rgba(255,255,255,0.2);color:#fff;font-weight:normal;display:none;"></span>
          </div>
       </div>
 
@@ -565,9 +541,7 @@ user:pass@1.1.1.1:1080"></textarea>
         </div>
         
         <div style="max-height:300px;overflow-y:auto;border:1px solid var(--brd);border-radius:8px;padding:5px;background:var(--bg);">
-           <div class="s5-list" id="s5ListArea">
-               <!-- JS 渲染列表 -->
-           </div>
+           <div class="s5-list" id="s5ListArea"></div>
         </div>
         <div style="text-align:right;margin-top:5px;"><button class="btn s btn-sm" style="padding:2px 6px;font-size:0.7rem;" onclick="clearSocksList()">清空列表</button></div>
       </div>
@@ -579,14 +553,11 @@ user:pass@1.1.1.1:1080"></textarea>
 </div>
 
 <script>
-const T='${TOKEN}', API='/api', CN_MAP = {
-    'CN':'中国','HK':'香港','MO':'澳门','TW':'台湾','JP':'日本','KR':'韩国','SG':'新加坡','US':'美国','GB':'英国','FR':'法国','DE':'德国','NL':'荷兰','RU':'俄罗斯','AU':'澳大利亚','CA':'加拿大'
-};
+const T='${TOKEN}', API='/api';
 
 let allNodes=[], viewNodes=[], curFilter='all', curPage=1, pageSize=24;
-// SOCKS5 相关全局变量
 let socksData = { enabled: false, host: '', port: 0, user: '', pass: '', tag: '', list: [] };
-let editingSocksIdx = -1; // 当前正在编辑的索引
+let editingSocksIdx = -1; 
 
 async function init(){
   const res = await fetch(\`\${API}/list?token=\${T}&t=\${Date.now()}\`).then(r=>r.json());
@@ -594,7 +565,6 @@ async function init(){
   b.className = res.source==='kv'?'badge kv':'badge err';
   b.innerText = res.source==='kv'?'KV 正常':(res.source==='system'?'无 KV':'KV 为空');
   
-  // 更新 SOCKS 状态指示器
   const s = document.getElementById('s5Status');
   if(res.socksStatus === 'on') s.classList.add('on'); else s.classList.remove('on');
   
@@ -607,14 +577,12 @@ function onSearch() { curPage = 1; applyFilter(); }
 function applyFilter(){
   const k = document.getElementById('sch').value.toLowerCase();
   viewNodes = allNodes.filter(n=>{
-    const sStr = (n.ip+(n.info?.isp||'')+(n.info?.country||'')).toLowerCase();
+    const sStr = n.ip.toLowerCase();
     if(k && !sStr.includes(k)) return false;
-    if(curFilter==='home') return n.info?.type==='home' && n.lat>0;
-    if(curFilter==='center') return n.info?.type==='center' && n.lat>0;
     if(curFilter==='fail') return n.lat<0;
     return true;
   });
-  viewNodes.sort((a,b)=> (b.lat>0?1:0)-(a.lat>0?1:0) || (a.info?.type==='home'?0:1)-(b.info?.type==='home'?0:1) || a.lat-b.lat);
+  viewNodes.sort((a,b)=> (b.lat>0?1:0)-(a.lat>0?1:0) || a.lat-b.lat);
   updateStats(); render();
 }
 
@@ -622,7 +590,6 @@ function updateStats(){
   const v = allNodes.filter(n=>n.lat>0);
   document.getElementById('stTotal').innerText=allNodes.length;
   document.getElementById('stOk').innerText=v.length;
-  document.getElementById('stHome').innerText=v.filter(n=>n.info?.type==='home').length;
   document.getElementById('stAvg').innerText=v.length?Math.round(v.reduce((a,b)=>a+b.lat,0)/v.length)+'ms':'-';
 }
 
@@ -643,12 +610,9 @@ function render(){
     if(n.lat>0){
       const c = n.lat>300?'bad':(n.lat>150?'mid':'ok');
       tags += \`<span class="tag t-lat \${c}">\${n.lat}ms</span>\`;
-      if(n.info?.country) tags += \`<span class="tag t-cnt"><img src="https://flagcdn.com/w20/\${n.info.country.toLowerCase()}.png" class="flag-img"> \${CN_MAP[n.info.country]||n.info.country}</span>\`;
-      if(n.info?.type==='home') tags += \`<span class="tag" style="background:#eff6ff;color:#1d4ed8">🏠 家宽</span>\`;
-      if(n.speed) tags += \`<span class="tag t-spd">🚀 \${n.speed}Mbps</span>\`;
-    } else { tags = \`<span class="tag t-lat bad">无效</span>\`; }
+    } else { tags = \`<span class="tag t-lat bad">无效或未测</span>\`; }
 
-    return \`<div class="item \${n.info?.type==='home'?'best':''}" id="c-\${id}">
+    return \`<div class="item" id="c-\${id}">
       <div style="display:flex;justify-content:space-between;align-items:center;">
         <span style="font-family:monospace;font-weight:bold;cursor:pointer" onclick="copy('\${n.ip}')">\${n.ip}</span>
         <div style="display:flex;gap:5px;">
@@ -657,7 +621,6 @@ function render(){
         </div>
       </div>
       <div style="display:flex;gap:6px;flex-wrap:wrap;">\${tags}</div>
-      <div style="font-size:0.75rem;color:var(--sec);overflow:hidden;text-overflow:ellipsis;white-space:nowrap;">🏢 \${n.info?.isp||'未知运营商'}</div>
     </div>\`;
   }).join('');
 }
@@ -674,10 +637,7 @@ async function runTest(){
         const r1 = await fetch(\`\${API}/test-single?token=\${T}&ip=\${n.ip}\`).then(r=>r.json());
         const idx = allNodes.findIndex(x=>x.ip===n.ip);
         if(r1.success){
-          const r2 = await fetch(\`\${API}/test-speed?token=\${T}&ip=\${n.ip}\`).then(r=>r.json());
-          if(r2.success && r2.speed > 0){
-            allNodes[idx] = {...allNodes[idx], lat:r1.latency, speed:r2.speed, info:{country:r1.country, isp:r1.isp, type:r1.type}};
-          } else { allNodes[idx].lat = -1; allNodes[idx].speed = 0; }
+          allNodes[idx] = {...allNodes[idx], lat:r1.latency};
         } else { allNodes[idx].lat = -1; }
       } catch(e){}
       if(card) card.classList.remove('testing-now');
@@ -686,7 +646,7 @@ async function runTest(){
     }
   };
   await Promise.all([worker(), worker(), worker()]);
-  await sync(); btn.disabled = false; bar.style.display='none'; applyFilter(); toast('测速完成');
+  await sync(); btn.disabled = false; bar.style.display='none'; applyFilter(); toast('可用性测试完成');
 }
 
 async function testOne(ip){
@@ -694,14 +654,11 @@ async function testOne(ip){
   if(card) card.classList.add('testing-now');
   try {
     const r1 = await fetch(\`\${API}/test-single?token=\${T}&ip=\${ip}\`).then(r=>r.json());
+    const idx = allNodes.findIndex(x=>x.ip===ip);
     if(r1.success){
-      const r2 = await fetch(\`\${API}/test-speed?token=\${T}&ip=\${ip}\`).then(r=>r.json());
-      const idx = allNodes.findIndex(x=>x.ip===ip);
-      if(r2.success && r2.speed > 0){
-        allNodes[idx] = {...allNodes[idx], lat:r1.latency, speed:r2.speed, info:{country:r1.country, isp:r1.isp, type:r1.type}};
-      } else { allNodes[idx].lat = -1; }
-      sync(); applyFilter();
-    }
+       allNodes[idx] = {...allNodes[idx], lat:r1.latency};
+    } else { allNodes[idx].lat = -1; }
+    sync(); applyFilter();
   } catch(e){}
   if(card) card.classList.remove('testing-now');
 }
@@ -720,7 +677,7 @@ async function del(ip){
 
 function cleanBad(){
   const bads = allNodes.filter(n=>n.lat<=0).map(n=>n.ip);
-  if(confirm(\`删除 \${bads.length} 个无效节点?\`)){
+  if(confirm(\`删除 \${bads.length} 个无效/未测节点?\`)){
     fetch(\`\${API}/batch-del?token=\${T}\`,{method:'POST',body:JSON.stringify({ips:bads})}).then(init);
   }
 }
@@ -737,7 +694,7 @@ function toast(m){ const d=document.createElement('div');d.className='toast';d.i
 
 function openExp(){
   const data = allNodes.filter(n=>n.lat>0).map(n=>n.ip).join('\\n');
-  showModal('导出节点', \`
+  showModal('导出可用节点', \`
     <div style="margin-bottom:10px;font-size:0.85rem;color:var(--sec)">仅导出当前有效（延迟 > 0）的节点</div>
     <textarea id="expArea" style="width:100%;height:200px;font-size:0.8rem;background:var(--bg)">\${data}</textarea>
     <div style="display:flex;gap:10px;justify-content:flex-end;margin-top:10px;">
@@ -756,9 +713,35 @@ function showModal(t, b, isCustomFooter = false){
   m.classList.add('show');
 }
 
-// ==========================================
-// SOCKS5 管理相关逻辑 (核心修改区域)
-// ==========================================
+// ----------------- 新增：静态兜底节点管理 -----------------
+async function openStaticFallback() {
+  const m = document.getElementById('modal');
+  m.classList.add('show');
+  document.getElementById('mContent').innerHTML = document.getElementById('tplStaticFallback').innerHTML;
+  
+  try {
+    const res = await fetch(\`\${API}/static-fallback-get?token=\${T}\`).then(r=>r.json());
+    document.getElementById('staticFallbackInp').value = (res || []).join('\\n');
+  } catch(e) { toast('读取兜底节点失败'); }
+}
+
+async function saveStaticFallback() {
+  const lines = document.getElementById('staticFallbackInp').value
+                .split('\\n').map(l => l.trim()).filter(l => l);
+  
+  try {
+    await fetch(\`\${API}/static-fallback-set?token=\${T}\`, {
+      method: 'POST',
+      body: JSON.stringify(lines)
+    });
+    closeModal();
+    toast('✅ 全局兜底节点已保存并生效');
+  } catch(e) {
+    toast('保存失败');
+  }
+}
+// ----------------------------------------------------------
+
 async function openSocks(){
   const m = document.getElementById('modal');
   m.classList.add('show');
@@ -817,10 +800,6 @@ function renderSocksUI() {
   }).join('');
 }
 
-// ---------------------------------
-// SOCKS5 编辑/导入/导出/测速逻辑
-// ---------------------------------
-
 function editSocksItem(idx) {
     editingSocksIdx = idx;
     const item = socksData.list[idx];
@@ -830,7 +809,6 @@ function editSocksItem(idx) {
     document.getElementById('edPass').value = item.pass;
     document.getElementById('edTag').value = item.tag || '';
 
-    // 切换到编辑视图
     document.getElementById('s5EditBox').style.display = 'block';
     document.getElementById('s5MainView').style.display = 'none';
 }
@@ -853,7 +831,7 @@ function saveSocksEdit() {
         user: document.getElementById('edUser').value,
         pass: document.getElementById('edPass').value,
         tag: document.getElementById('edTag').value,
-        lat: 0 // 修改后重置测速状态
+        lat: 0 
     };
     saveSocksData(false);
     cancelSocksEdit();
@@ -943,7 +921,6 @@ function exportSocksNodes() {
     \`, true);
 }
 
-// 批量测速
 async function testAllSocks() {
     if(!socksData.list || !socksData.list.length) return;
     const btn = document.getElementById('btnTestAll');
